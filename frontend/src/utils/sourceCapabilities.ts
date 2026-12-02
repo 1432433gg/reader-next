@@ -78,8 +78,8 @@ function readUrlOptions(text: string): Record<string, unknown> | undefined {
   }
 }
 
-function readInlineUrlLiteral(input: string): string | undefined {
-  const quoted = /^\s*\{\{\s*("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')\s*\}\}\s*$/.exec(input)
+function readUrlLiteral(expression: string): string | undefined {
+  const quoted = /^("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')$/.exec(expression)
   if (quoted) {
     try {
       return JSON5.parse(quoted[1]!)
@@ -88,12 +88,28 @@ function readInlineUrlLiteral(input: string): string | undefined {
     }
   }
   // An unescaped template literal without substitutions already holds the URL.
-  return /^\s*\{\{\s*\x60((?:[^`\\$]|\$(?!\{))*)\x60\s*\}\}\s*$/.exec(input)?.[1]
+  return /^\x60((?:[^`\\$]|\$(?!\{))*)\x60$/.exec(expression)?.[1]
 }
 
 function inspectUrl(input: string, inRule = false) {
-  const literalTemplate = readInlineUrlLiteral(input)
-  const rule = literalTemplate ?? input
+  const optionBoundary = /,\s*\{(?!\{)/.exec(input)
+  const stage = /<js>([\s\S]*?)<\/js>|@js:([\s\S]*)/i.exec(input)
+  let rule = input
+  let explicitScript = false
+  if (stage && (!optionBoundary || stage.index < optionBoundary.index)) {
+    explicitScript = true
+    const expression = (stage[1] ?? stage[2] ?? '').trim().replace(/^return[ \t]+/, '').replace(/;$/, '').trim()
+    const literal = readUrlLiteral(expression)
+    const suffix = stage[1] === undefined ? '' : input.slice(stage.index + stage[0].length).trim()
+    if (literal === undefined || /<js>|@js:/i.test(suffix)) {
+      return { javascript: true, webView: false }
+    }
+    rule = suffix ? suffix.replaceAll('@result', () => literal) : literal
+  }
+  const inline = /^\s*\{\{([\s\S]*)\}\}\s*$/.exec(rule)
+  const inlineLiteral = inline ? readUrlLiteral(inline[1]!.trim()) : undefined
+  rule = inlineLiteral ?? rule
+  const staticScript = explicitScript || inlineLiteral !== undefined
   const hasScript = inRule ? hasRuleScript : hasUrlScript
 
   // Replace inline expressions before parsing the options, just as the URL
@@ -101,21 +117,12 @@ function inspectUrl(input: string, inRule = false) {
   const dynamic = '__reader_next_dynamic_value__'
   const substituted = rule.replace(template, dynamic)
   const boundary = /,\s*(?=\{)/.exec(substituted)
-  if (!boundary) return { javascript: literalTemplate !== undefined || hasScript(rule), webView: false }
+  if (!boundary) return { javascript: staticScript || hasScript(rule), webView: false }
 
   const optionsStart = boundary.index + boundary[0].length
   const optionsText = substituted.slice(optionsStart)
     .replace(new RegExp('(:\\s*)' + dynamic + '(?=\\s*[,}])', 'g'), '$1null')
-  let options = readUrlOptions(optionsText)
-  let scriptLiteral = false
-  if (!options) {
-    // A URL-producing script may contain a literal request option object.
-    const literal = /^(\{[\s\S]*\})\s*['"`]\s*;?\s*(?:<\/js>)?\s*$/.exec(optionsText)
-    if (literal && hasScript(rule)) {
-      options = readUrlOptions(literal[1]!)
-      scriptLiteral = options !== undefined
-    }
-  }
+  const options = readUrlOptions(optionsText)
   const webView = options?.webView
   const enabled = typeof webView === 'string'
     ? !!webView.trim() && !/^(?:false)$/i.test(webView.trim()) && !webView.includes(dynamic)
@@ -124,7 +131,7 @@ function inspectUrl(input: string, inRule = false) {
   // Use the original prefix so expressions and script stages are still visible.
   const originalBoundary = /,\s*(?=\{(?!\{))/.exec(rule)
   return {
-    javascript: literalTemplate !== undefined || scriptLiteral
+    javascript: staticScript
       || hasScript(originalBoundary ? rule.slice(0, originalBoundary.index) : rule)
       || nonblank(options?.js) || hasInlineScript(rule),
     webView: enabled,
