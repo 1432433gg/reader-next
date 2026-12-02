@@ -5,17 +5,18 @@
         <h3 id="import-title">选择导入书源</h3>
         <p>勾选要导入的书源后，点击“确认导入”。</p>
       </header>
-      <div class="import-stats" aria-live="polite">共 {{ rows.length }} 条 · 显示 {{ filtered.length }} 条 · 已选 {{ selected.size }} 条</div>
+      <div class="import-stats" aria-live="polite">共 {{ rows.length }} 条 · 显示 {{ filtered.length }} 条</div>
       <div class="import-filters">
-        <input v-model="query" aria-label="搜索书源" placeholder="搜索名称、地址或分组" />
+        <input v-model="query" aria-label="搜索书源" placeholder="搜索名称、地址或标签" />
         <button type="button" :disabled="busy || !selectable.length" @click="toggleVisible">{{ allVisible ? '取消当前结果' : '全选当前结果' }}</button>
       </div>
+      <SourceTypeFilter v-model="type" :disabled="busy" />
       <div class="import-columns" aria-hidden="true"><span>选择</span><span>名称 / 地址 / 分组</span><span>状态</span></div>
       <div class="import-rows" tabindex="0" aria-label="待导入书源列表">
         <div v-for="row in filtered" :key="row.id" class="import-row">
           <input type="checkbox" :aria-label="`选择第 ${row.id + 1} 条`" :disabled="busy || !!row.error" :checked="selected.has(row.id)" @change="toggle(row.id)" />
           <div class="import-info">
-            <strong>{{ typeof row.source?.bookSourceName === 'string' ? row.source.bookSourceName : `第 ${row.id + 1} 条` }}</strong>
+            <strong>{{ typeof row.source?.bookSourceName === 'string' ? row.source.bookSourceName : `第 ${row.id + 1} 条` }} <SourceTypeLabels :labels="row.labels" /></strong>
             <span>{{ typeof row.source?.bookSourceUrl === 'string' ? row.source.bookSourceUrl : '' }}</span>
             <span v-if="typeof row.source?.bookSourceGroup === 'string'">{{ row.source.bookSourceGroup }}</span>
           </div>
@@ -25,8 +26,9 @@
       </div>
       <p v-if="error" class="import-error" role="alert">{{ error }}</p>
       <footer class="import-actions">
+        <span aria-live="polite">已选 {{ eligible.length }} 条</span>
         <button type="button" :disabled="busy" @click="cancel">取消</button>
-        <button type="button" :disabled="busy || !selected.size" @click="submit">{{ busy ? '保存中…' : '确认导入' }}</button>
+        <button class="import-confirm" type="button" :disabled="busy || !eligible.length" @click="submit">{{ busy ? '保存中…' : '确认导入' }}</button>
       </footer>
     </section>
   </div>
@@ -36,19 +38,23 @@
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import type { BookSource } from '../../types'
 import { createImportRows } from '../../utils/sourceImport'
+import { classifyBookSource, matchesSourceText, matchesSourceType, type SourceTypeFilter as TypeFilter } from '../../utils/sourceCapabilities'
+import SourceTypeFilter from './SourceTypeFilter.vue'
+import SourceTypeLabels from './SourceTypeLabels.vue'
 
 const props = defineProps<{ values: unknown[]; existing: BookSource[]; busy: boolean; error: string }>()
 const emit = defineEmits<{ cancel: []; confirm: [sources: BookSource[]] }>()
-const rows = createImportRows(props.values)
+const rows = createImportRows(props.values).map((row) => ({ ...row, labels: classifyBookSource(row.source) }))
 const selected = ref(new Set<number>())
 const query = ref('')
+const type = ref<TypeFilter>('')
 const dialog = ref<HTMLElement>()
 const existingUrls = computed(() => new Set(props.existing.map((source) => source.bookSourceUrl)))
-const filtered = computed(() => {
-  const needle = query.value.trim().toLocaleLowerCase()
-  return rows.filter((row) => !needle || [row.source?.bookSourceName, row.source?.bookSourceUrl, row.source?.bookSourceGroup]
-    .some((field) => typeof field === 'string' && field.toLocaleLowerCase().includes(needle)))
-})
+const matchingType = computed(() => rows.filter((row) => matchesSourceType(row.labels, type.value)))
+const filtered = computed(() => matchingType.value.filter((row) => matchesSourceText(row.source, row.labels, query.value, true)))
+const eligible = computed(() => matchingType.value.flatMap((row) =>
+  !row.error && row.source && selected.value.has(row.id) ? [row.source] : [],
+))
 const selectable = computed(() => filtered.value.filter((row) => !row.error))
 const allVisible = computed(() => selectable.value.length > 0 && selectable.value.every((row) => selected.value.has(row.id)))
 function toggle(id: number) {
@@ -62,7 +68,7 @@ function toggleVisible() {
   selectable.value.forEach((row) => remove ? selected.value.delete(row.id) : selected.value.add(row.id))
 }
 function submit() {
-  if (!props.busy && selected.value.size) emit('confirm', rows.filter((row) => selected.value.has(row.id) && !row.error).map((row) => row.source!))
+  if (!props.busy && eligible.value.length) emit('confirm', eligible.value)
 }
 function cancel() { if (!props.busy) emit('cancel') }
 function trapFocus(event: KeyboardEvent) {
@@ -110,14 +116,16 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .import-backdrop { position: fixed; top: var(--viewport-offset-top, 0px); bottom: var(--viewport-offset-bottom, 0px); left: 0; right: 0; z-index: calc(var(--z-modal, 1000) + 3); background: #0008; display: flex; align-items: center; justify-content: center; padding: 12px; overscroll-behavior: none; }
-.import-dialog { box-sizing: border-box; width: min(900px, 100%); height: min(740px, calc(var(--app-visual-height, var(--app-height, 100vh)) - 24px)); max-height: calc(var(--app-visual-height, var(--app-height, 100vh)) - 24px); min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: 12px; background: var(--color-bg-elevated, white); color: var(--color-text-primary, #222); padding: 16px; gap: 10px; }
+.import-dialog { box-sizing: border-box; width: min(900px, 100%); height: min(740px, calc(var(--app-visual-height, var(--app-height, 100vh)) - 24px)); max-height: calc(var(--app-visual-height, var(--app-height, 100vh)) - 24px); min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: 12px; background: var(--color-bg-elevated, white); color: var(--color-text, #222); padding: 16px; gap: 10px; }
 .import-heading, .import-stats, .import-filters, .import-columns, .import-actions, .import-error { flex: 0 0 auto; min-width: 0; }
 .import-heading h3 { margin: 0 0 6px; font-size: 18px; }
 .import-heading p { margin: 0; font-size: 13px; }
 .import-stats { font-size: 13px; }
 .import-filters { display: flex; gap: 8px; }
 .import-filters input { flex: 1; min-width: 0; width: 0; }
-.import-dialog button, .import-filters input { font: inherit; font-size: 13px; border: 1px solid var(--color-border, #aaa); border-radius: 6px; padding: 8px; background: var(--color-bg, #f7f7f7); color: inherit; }
+.import-actions button, .import-filters button, .import-filters input { font: inherit; font-size: 13px; border: 1px solid var(--color-border, #aaa); border-radius: 6px; padding: 8px; background: var(--color-bg, #f7f7f7); color: inherit; }
+.import-actions .import-confirm { border-color: var(--color-primary); background: var(--color-primary); color: #171717; }
+.import-row input { accent-color: var(--color-primary); }
 .import-dialog button:disabled { opacity: .5; }
 .import-columns, .import-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) 84px; gap: 8px; }
 .import-columns { font-size: 12px; border-bottom: 1px solid #aaa6; padding: 4px 8px; }
@@ -125,9 +133,10 @@ onBeforeUnmount(() => {
 .import-row { padding: 10px 8px; border-bottom: 1px solid #aaa4; align-items: start; font-size: 13px; }
 .import-row input { margin-top: 3px; }
 .import-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
-.import-info span { font-size: 12px; }
+.import-info > span { font-size: 12px; }
 .import-status { overflow-wrap: anywhere; font-size: 12px; }
-.import-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.import-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.import-actions span { margin-inline-end: auto; font-size: 13px; }
 .import-error { color: var(--color-danger, #b22); font-size: 12px; margin: 0; max-height: 3em; overflow: auto; }
 .import-empty { text-align: center; }
 @media (max-width: 420px) { .import-dialog { padding: 10px; gap: 8px; } .import-columns, .import-row { grid-template-columns: 28px minmax(0, 1fr) 60px; gap: 4px; } }

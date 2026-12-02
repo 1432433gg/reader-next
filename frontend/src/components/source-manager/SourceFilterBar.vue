@@ -18,7 +18,8 @@
       <input
         :value="filterText"
         type="text"
-        placeholder="搜索书源名称或 URL"
+        placeholder="搜索名称、地址或标签"
+        aria-label="搜索书源"
         @input="$emit('update:filterText', ($event.target as HTMLInputElement).value)"
       />
     </div>
@@ -35,13 +36,18 @@
       <button class="mini-btn" type="button" @click="$emit('clear-selection')">清空</button>
       <button class="mini-btn danger" type="button" @click="$emit('delete-selection')">删除选中</button>
     </div>
+    <SourceTypeFilter class="type-filter" :model-value="filterType" @update:model-value="$emit('update:filterType', $event)" />
   </section>
 </template>
 
 <script setup lang="ts">
+import SourceTypeFilter from './SourceTypeFilter.vue'
+import type { SourceTypeFilter as TypeFilter } from '../../utils/sourceCapabilities'
+
 defineProps<{
   filterText: string
   filterGroup: string
+  filterType: TypeFilter
   groups: string[]
   allSelected: boolean
   partiallySelected: boolean
@@ -52,6 +58,7 @@ defineProps<{
 defineEmits<{
   'update:filterText': [value: string]
   'update:filterGroup': [value: string]
+  'update:filterType': [value: TypeFilter]
   'toggle-current-selection': []
   'clear-selection': []
   'delete-selection': []
@@ -61,6 +68,7 @@ defineEmits<{
 <style scoped>
 .filter-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   padding: 14px 24px 0;
@@ -110,6 +118,8 @@ defineEmits<{
   background: transparent;
   outline: none;
 }
+.search-field:focus-within { outline: 2px solid var(--color-primary); }
+.type-filter { flex: 0 0 100%; }
 
 .group-select {
   min-width: 150px;
@@ -163,6 +173,7 @@ defineEmits<{
 }
 
 @media (max-width: 760px) {
+  .type-filter { flex-basis: auto; }
   .filter-bar {
     flex-direction: column;
     align-items: stretch;

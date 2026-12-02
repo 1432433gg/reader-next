@@ -36,6 +36,7 @@
           <SourceFilterBar
             :filter-text="filterText"
             :filter-group="filterGroup"
+            :filter-type="filterType"
             :groups="groupList"
             :all-selected="allFilteredSelected"
             :partially-selected="partiallyFilteredSelected"
@@ -43,6 +44,7 @@
             :has-sources="filteredSources.length > 0"
             @update:filter-text="filterText = $event"
             @update:filter-group="filterGroup = $event"
+            @update:filter-type="filterType = $event"
             @toggle-current-selection="toggleFilteredSelection"
             @clear-selection="clearSelection"
             @delete-selection="removeSelectedSources"
@@ -52,6 +54,7 @@
             <SourceList
               class="source-list-slot"
               :sources="filteredSources"
+              :type-labels="typeLabels"
               :loading="loading"
               :selected-urls="selectedSourceUrls"
               :active-url="editingSource?.bookSourceUrl"
@@ -177,6 +180,7 @@ import { chunkBookSourceUrls, mergeBookSourceTestResponses } from '../utils/sour
 import SourceEditorPanel from './source-manager/SourceEditorPanel.vue'
 import SourceFilterBar from './source-manager/SourceFilterBar.vue'
 import SourceList from './source-manager/SourceList.vue'
+import { classifyBookSource, type SourceTypeFilter } from '../utils/sourceCapabilities'
 import SourceManagerHeader from './source-manager/SourceManagerHeader.vue'
 import SourceSubscriptionPanel from './source-manager/SourceSubscriptionPanel.vue'
 import { storeToRefs } from 'pinia'
@@ -211,6 +215,7 @@ function cancelImport() {
 const testingSources = ref(false)
 const filterText = ref('')
 const filterGroup = ref('')
+const filterType = ref<SourceTypeFilter>('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const selectedSourceUrls = ref(new Set<string>())
 
@@ -249,8 +254,9 @@ const loginPreviewFrameHtml = ref('')
 
 const groupList = computed(() => getBookSourceGroups(sources.value))
 
+const typeLabels = computed(() => new Map(sources.value.map((source) => [source, classifyBookSource(source)])))
 const filteredSources = computed(() =>
-  filterBookSources(sources.value, filterText.value, filterGroup.value)
+  filterBookSources(sources.value, filterText.value, filterGroup.value, filterType.value, typeLabels.value)
 )
 
 const sourceStats = computed(() => getBookSourceStats(sources.value, filteredSources.value))

@@ -1,4 +1,5 @@
 import type { BookSource, RssSource } from '../types'
+import { classifyBookSource, matchesSourceText, matchesSourceType, type SourceTypeFilter } from './sourceCapabilities'
 
 export function getVisibleSelection<T>(
   visibleItems: T[],
@@ -34,14 +35,14 @@ export function filterBookSources(
   sources: BookSource[],
   filterText: string,
   filterGroup: string,
+  filterType: SourceTypeFilter = '',
+  labels?: ReadonlyMap<BookSource, ReturnType<typeof classifyBookSource>>,
 ) {
-  const keyword = filterText.trim().toLowerCase()
   return sources.filter((source) => {
-    const matchesText = !keyword
-      || source.bookSourceName.toLowerCase().includes(keyword)
-      || source.bookSourceUrl.toLowerCase().includes(keyword)
     const matchesGroup = !filterGroup || source.bookSourceGroup?.includes(filterGroup)
-    return matchesText && matchesGroup
+    if (!matchesGroup) return false
+    const types = labels?.get(source) ?? classifyBookSource(source)
+    return matchesSourceType(types, filterType) && matchesSourceText(source, types, filterText)
   })
 }
 

@@ -17,6 +17,26 @@ function setup() {
   return wrapper
 }
 describe('import selection', () => {
+  it('counts and submits only checked rows in the current type, including text-hidden rows', async () => {
+    const wrapper = setup()
+    const type = (label: string) => wrapper.findAll('[aria-label="书源类型"] button').find((button) => button.text() === label)!
+    const confirm = wrapper.get('.import-confirm')
+    const checks = wrapper.findAll<HTMLInputElement>('input[type=checkbox]')
+    await checks[0]!.setValue(true)
+    await checks[1]!.setValue(true)
+    await type('WebView').trigger('click')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await type('JavaScript').trigger('click')
+    expect(wrapper.get('.import-actions span').text()).toBe('已选 1 条')
+    await wrapper.get('input[aria-label="搜索书源"]').setValue('no-match')
+    expect(wrapper.findAll('.import-row')).toHaveLength(0)
+    await confirm.trigger('click')
+    expect(wrapper.emitted('confirm')?.[0]).toEqual([[values[0]]])
+    await type('全部').trigger('click')
+    expect(wrapper.get('.import-actions span').text()).toBe('已选 2 条')
+    await confirm.trigger('click')
+    expect(wrapper.emitted('confirm')?.[1]).toEqual([[values[0], values[1]]])
+  })
   it('starts empty, rejects duplicate/invalid rows, keeps hidden selection and original fields', async () => {
     const wrapper = setup()
     expect(wrapper.get('.import-actions button:last-child').attributes('disabled')).toBeDefined()

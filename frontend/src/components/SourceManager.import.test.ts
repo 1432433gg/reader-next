@@ -65,7 +65,8 @@ describe('three import entrypoints', () => {
     })
     it(`${entry}: saves only selected objects and updates time only after success`, async () => {
       const preview = await open(entry)
-      await preview.get('input[type=checkbox]').setValue(true)
+      for (const checkbox of preview.findAll('input[type=checkbox]')) await checkbox.setValue(true)
+      await preview.findAll('[aria-label="书源类型"] button').find((button) => button.text() === 'JavaScript')!.trigger('click')
       await preview.get('.import-actions button:last-child').trigger('click')
       await flushPromises()
       expect(api.saveBookSources).toHaveBeenCalledExactlyOnceWith([pack[0]], expect.anything())

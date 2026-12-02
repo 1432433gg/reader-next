@@ -22,7 +22,7 @@
           />
         </label>
         <button class="source-info" type="button" @click="$emit('edit', source)">
-          <span class="source-name">{{ source.bookSourceName }}</span>
+          <span class="source-name">{{ source.bookSourceName }} <SourceTypeLabels :labels="typeLabels.get(source) ?? []" /></span>
           <span class="source-url">{{ source.bookSourceUrl }}</span>
           <span v-if="source.bookSourceGroup" class="source-group">{{ source.bookSourceGroup }}</span>
         </button>
@@ -54,9 +54,12 @@
 
 <script setup lang="ts">
 import type { BookSource } from '../../types'
+import type { classifyBookSource } from '../../utils/sourceCapabilities'
+import SourceTypeLabels from './SourceTypeLabels.vue'
 
 defineProps<{
   sources: BookSource[]
+  typeLabels: ReadonlyMap<BookSource, ReturnType<typeof classifyBookSource>>
   loading: boolean
   selectedUrls: ReadonlySet<string>
   activeUrl?: string
@@ -132,9 +135,7 @@ defineEmits<{
 .source-name {
   max-width: 100%;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .source-url {

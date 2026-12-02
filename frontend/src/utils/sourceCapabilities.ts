@@ -1,0 +1,166 @@
+import JSON5 from 'json5'
+import type { BookSource } from '../types'
+
+export const sourceTypes = ['Standard', 'JavaScript', 'WebView'] as const
+type SourceType = typeof sourceTypes[number]
+export type SourceTypeFilter = '' | SourceType
+
+const typeAliases: Record<SourceType, string[]> = {
+  Standard: ['standard', '普通'],
+  JavaScript: ['javascript', 'js'],
+  WebView: ['webview', 'web'],
+}
+
+// Keep these fields aligned with the parser and crawler. In particular, webJs
+// is renderer-side code, and comments, names and unknown keys are metadata.
+const listingRules = 'bookList name author intro kind lastChapter updateTime wordCount'
+const ruleFields = {
+  ruleSearch: listingRules + ' bookUrl coverUrl',
+  ruleExplore: listingRules + ' bookUrl coverUrl',
+  ruleBookInfo: 'init name author intro kind lastChapter updateTime wordCount coverUrl tocUrl canReName downloadUrls',
+  ruleToc: 'init chapterList chapterName chapterUrl isVolume isVip isPay updateTime nextTocUrl',
+  ruleContent: 'content title nextContentUrl',
+}
+const urlFields = new Set('bookUrl coverUrl tocUrl downloadUrls chapterUrl nextTocUrl nextContentUrl'.split(' '))
+const template = /\{\{([\s\S]*?)\}\}/g
+
+function readObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function parseRuleObject(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return {}
+    }
+  }
+  return readObject(value)
+}
+
+function hasInlineScript(rule: string) {
+  return Array.from(rule.matchAll(template)).some(([, expression]) => {
+    const code = expression.trim()
+    return code && !/^(?:key|page|@get:\{[^}]*\}?)$/.test(code) && !/^\$(?:[.\[]|$)/.test(code)
+  })
+}
+
+function hasRuleScript(rule: string) {
+  return /@js:|<js>[\s\S]*?<\/js>|^\s*js:/i.test(rule) || hasInlineScript(rule)
+}
+
+function nonblank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function inspectUrl(input: string) {
+  const literalTemplate = /^\s*\{\{\s*(['"`])([\s\S]*)\1\s*\}\}\s*$/.exec(input)
+  const rule = literalTemplate?.[2] ?? input
+
+  // Replace inline expressions before parsing the options, just as the URL
+  // analyzer does. A dynamic webView value has no statically known truth value.
+  const dynamic = '__reader_next_dynamic_value__'
+  const substituted = rule.replace(template, dynamic)
+  const boundary = /,\s*(?=\{)/.exec(substituted)
+  if (!boundary) return { javascript: !!literalTemplate || hasRuleScript(rule), webView: false }
+
+  const optionsStart = boundary.index + boundary[0].length
+  const optionsText = substituted.slice(optionsStart)
+    .replace(new RegExp('(:\\s*)' + dynamic + '(?=\\s*[,}])', 'g'), '$1null')
+  let options: Record<string, unknown> = {}
+  let scriptLiteral = false
+  try {
+    options = readObject(JSON5.parse(optionsText))
+  } catch {
+    // A URL-producing script may contain a literal request option object.
+    const literal = /^(\{[\s\S]*\})\s*['"`]\s*;?\s*(?:<\/js>)?\s*$/.exec(optionsText)
+    if (literal && hasRuleScript(rule)) {
+      try {
+        options = readObject(JSON5.parse(literal[1]!))
+        scriptLiteral = true
+      } catch {
+        // Dynamic or malformed options do not establish a capability.
+      }
+    }
+  }
+  const webView = options.webView
+  const enabled = typeof webView === 'string'
+    ? !!webView.trim() && !/^(?:false)$/i.test(webView.trim()) && !webView.includes(dynamic)
+    : webView != null && webView !== false
+
+  // Use the original prefix so expressions and script stages are still visible.
+  const originalBoundary = /,\s*(?=\{(?!\{))/.exec(rule)
+  return {
+    javascript: !!literalTemplate || scriptLiteral || hasRuleScript(originalBoundary ? rule.slice(0, originalBoundary.index) : rule)
+      || nonblank(options.js) || hasInlineScript(rule),
+    webView: enabled,
+  }
+}
+
+export function classifyBookSource(source?: BookSource): SourceType[] {
+  if (!source) return []
+  const fields = source as unknown as Record<string, unknown>
+  let javascript = ['jsLib', 'loginCheckJs'].some((key) => nonblank(fields[key]))
+    || (nonblank(source.header) && /^\s*(?:@js:|<js>)/.test(source.header))
+  let webView = false
+  function inspectRequest(value: unknown) {
+    if (!nonblank(value)) return
+    const capabilities = inspectUrl(value)
+    javascript ||= capabilities.javascript
+    webView ||= capabilities.webView
+  }
+
+  inspectRequest(fields.searchUrl ?? fields.ruleSearchUrl)
+  inspectRequest(fields.loginUrl)
+  const explore = fields.exploreUrl ?? fields.ruleFindUrl
+  if (nonblank(explore)) {
+    if (/^\s*(?:@js:|<js>)/.test(explore)) {
+      inspectRequest(explore)
+    } else if (/^\s*\[/.test(explore)) {
+      try {
+        const normalized = explore.replace(/"(?:\\.|[^"\\])*"|<|>/g, (token) =>
+          token === '<' ? '{' : token === '>' ? '}' : token,
+        )
+        const entries: unknown = JSON.parse(normalized)
+        if (Array.isArray(entries)) entries.forEach((entry) => {
+          const kind = readObject(entry)
+          if (nonblank(kind.title)) inspectRequest(kind.url)
+        })
+      } catch {
+        // Malformed discovery JSON contains no usable request.
+      }
+    } else {
+      for (const entry of explore.split(/\r?\n|&&/)) {
+        const separator = entry.indexOf('::')
+        if (separator > 0 && entry.slice(0, separator).trim()) inspectRequest(entry.slice(separator + 2))
+      }
+    }
+  }
+  for (const [section, keys] of Object.entries(ruleFields)) {
+    const rules = parseRuleObject(fields[section])
+    for (const key of keys.split(' ')) {
+      const value = rules[key]
+      if (urlFields.has(key)) inspectRequest(value)
+      else if (nonblank(value)) javascript ||= hasRuleScript(value)
+    }
+    if (section === 'ruleToc') javascript ||= nonblank(rules.preUpdateJs) || nonblank(rules.formatJs)
+  }
+
+  const labels: SourceType[] = []
+  if (javascript) labels.push('JavaScript')
+  if (webView) labels.push('WebView')
+  return labels.length ? labels : ['Standard']
+}
+
+export function matchesSourceType(labels: readonly SourceType[], type: SourceTypeFilter) {
+  return !type || labels.includes(type)
+}
+
+export function matchesSourceText(source: BookSource | undefined, labels: readonly SourceType[], query: string, includeGroup = false) {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return true
+  const fields = [source?.bookSourceName, source?.bookSourceUrl, includeGroup ? source?.bookSourceGroup : undefined]
+  return fields.some((value) => typeof value === 'string' && value.toLowerCase().includes(needle))
+    || labels.some((label) => label.toLowerCase().includes(needle) || typeAliases[label].includes(needle))
+}
