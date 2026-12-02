@@ -46,45 +46,77 @@ function hasInlineScript(rule: string) {
   })
 }
 
+function hasUrlScript(rule: string) {
+  return /@js:|<js>[\s\S]*?<\/js>/i.test(rule) || hasInlineScript(rule)
+}
+
 function hasRuleScript(rule: string) {
-  return /@js:|<js>[\s\S]*?<\/js>|^\s*js:/i.test(rule) || hasInlineScript(rule)
+  return /^\s*js:/i.test(rule) || hasUrlScript(rule)
 }
 
 function nonblank(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-function inspectUrl(input: string) {
-  const literalTemplate = /^\s*\{\{\s*(['"`])([\s\S]*)\1\s*\}\}\s*$/.exec(input)
-  const rule = literalTemplate?.[2] ?? input
+function readUrlOptions(text: string): Record<string, unknown> | undefined {
+  try {
+    return readObject(JSON5.parse(text))
+  } catch {
+    // The URL analyzer retries with literal controls escaped inside JSON strings.
+    const escaped = text.replace(/"(?:\\[\s\S]|[^"\\])*"/g, (quoted) =>
+      quoted.replace(/\\[\s\S]|[\x00-\x1f]/g, (token) =>
+        token.length === 1 ? JSON.stringify(token).slice(1, -1) : token,
+      ),
+    )
+    if (escaped !== text) {
+      try {
+        return readObject(JSON5.parse(escaped))
+      } catch {
+        return undefined
+      }
+    }
+  }
+}
+
+function readInlineUrlLiteral(input: string): string | undefined {
+  const quoted = /^\s*\{\{\s*("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')\s*\}\}\s*$/.exec(input)
+  if (quoted) {
+    try {
+      return JSON5.parse(quoted[1]!)
+    } catch {
+      return undefined
+    }
+  }
+  // An unescaped template literal without substitutions already holds the URL.
+  return /^\s*\{\{\s*\x60((?:[^`\\$]|\$(?!\{))*)\x60\s*\}\}\s*$/.exec(input)?.[1]
+}
+
+function inspectUrl(input: string, inRule = false) {
+  const literalTemplate = readInlineUrlLiteral(input)
+  const rule = literalTemplate ?? input
+  const hasScript = inRule ? hasRuleScript : hasUrlScript
 
   // Replace inline expressions before parsing the options, just as the URL
   // analyzer does. A dynamic webView value has no statically known truth value.
   const dynamic = '__reader_next_dynamic_value__'
   const substituted = rule.replace(template, dynamic)
   const boundary = /,\s*(?=\{)/.exec(substituted)
-  if (!boundary) return { javascript: !!literalTemplate || hasRuleScript(rule), webView: false }
+  if (!boundary) return { javascript: literalTemplate !== undefined || hasScript(rule), webView: false }
 
   const optionsStart = boundary.index + boundary[0].length
   const optionsText = substituted.slice(optionsStart)
     .replace(new RegExp('(:\\s*)' + dynamic + '(?=\\s*[,}])', 'g'), '$1null')
-  let options: Record<string, unknown> = {}
+  let options = readUrlOptions(optionsText)
   let scriptLiteral = false
-  try {
-    options = readObject(JSON5.parse(optionsText))
-  } catch {
+  if (!options) {
     // A URL-producing script may contain a literal request option object.
     const literal = /^(\{[\s\S]*\})\s*['"`]\s*;?\s*(?:<\/js>)?\s*$/.exec(optionsText)
-    if (literal && hasRuleScript(rule)) {
-      try {
-        options = readObject(JSON5.parse(literal[1]!))
-        scriptLiteral = true
-      } catch {
-        // Dynamic or malformed options do not establish a capability.
-      }
+    if (literal && hasScript(rule)) {
+      options = readUrlOptions(literal[1]!)
+      scriptLiteral = options !== undefined
     }
   }
-  const webView = options.webView
+  const webView = options?.webView
   const enabled = typeof webView === 'string'
     ? !!webView.trim() && !/^(?:false)$/i.test(webView.trim()) && !webView.includes(dynamic)
     : webView != null && webView !== false
@@ -92,8 +124,9 @@ function inspectUrl(input: string) {
   // Use the original prefix so expressions and script stages are still visible.
   const originalBoundary = /,\s*(?=\{(?!\{))/.exec(rule)
   return {
-    javascript: !!literalTemplate || scriptLiteral || hasRuleScript(originalBoundary ? rule.slice(0, originalBoundary.index) : rule)
-      || nonblank(options.js) || hasInlineScript(rule),
+    javascript: literalTemplate !== undefined || scriptLiteral
+      || hasScript(originalBoundary ? rule.slice(0, originalBoundary.index) : rule)
+      || nonblank(options?.js) || hasInlineScript(rule),
     webView: enabled,
   }
 }
@@ -104,9 +137,9 @@ export function classifyBookSource(source?: BookSource): SourceType[] {
   let javascript = ['jsLib', 'loginCheckJs'].some((key) => nonblank(fields[key]))
     || (nonblank(source.header) && /^\s*(?:@js:|<js>)/.test(source.header))
   let webView = false
-  function inspectRequest(value: unknown) {
+  function inspectRequest(value: unknown, inRule = false) {
     if (!nonblank(value)) return
-    const capabilities = inspectUrl(value)
+    const capabilities = inspectUrl(value, inRule)
     javascript ||= capabilities.javascript
     webView ||= capabilities.webView
   }
@@ -141,7 +174,7 @@ export function classifyBookSource(source?: BookSource): SourceType[] {
     const rules = parseRuleObject(fields[section])
     for (const key of keys.split(' ')) {
       const value = rules[key]
-      if (urlFields.has(key)) inspectRequest(value)
+      if (urlFields.has(key)) inspectRequest(value, true)
       else if (nonblank(value)) javascript ||= hasRuleScript(value)
     }
     if (section === 'ruleToc') javascript ||= nonblank(rules.preUpdateJs) || nonblank(rules.formatJs)
