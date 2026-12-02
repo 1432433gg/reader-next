@@ -40,10 +40,10 @@
               <span class="subscription-url">{{ item.url }}</span>
               <span v-if="item.lastSyncedAt" class="subscription-time">上次同步 {{ formatTime(item.lastSyncedAt) }}</span>
             </div>
-            <form v-if="editDraft?.url === item.url" class="subscription-edit" @submit.prevent="$emit('save-edit')">
+            <form v-if="editDraft?.url === item.url" class="subscription-edit" @submit.prevent>
               <label>名称<input v-model="editDraft.name" aria-label="修改订阅名称" :disabled="busy" /></label>
               <label>链接<input v-model="editDraft.newUrl" aria-label="修改订阅链接" :disabled="busy" inputmode="url" /></label>
-              <div><button type="button" class="mini-btn" :disabled="busy" @click="$emit('cancel-edit')">取消</button><button type="submit" class="mini-btn primary" :disabled="busy">保存修改</button></div>
+              <div><button type="button" class="mini-btn" :disabled="busy" @click="$emit('cancel-edit')">取消</button><button type="button" class="mini-btn primary" :disabled="busy" @click="$emit('save-edit')">保存修改</button></div>
             </form>
             <div class="subscription-actions">
               <button class="mini-btn" type="button" :disabled="busy || !!editDraft" @click="$emit('sync-subscription', item.url)">同步</button>
