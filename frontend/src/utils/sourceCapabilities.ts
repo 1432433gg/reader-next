@@ -92,6 +92,7 @@ function readUrlLiteral(expression: string): string | undefined {
 }
 
 function inspectUrl(input: string, inRule = false) {
+  const dynamic = '__reader_next_dynamic_value__'
   const optionBoundary = /,\s*\{(?!\{)/.exec(input)
   const stage = /<js>([\s\S]*?)<\/js>|@js:([\s\S]*)/i.exec(input)
   let rule = input
@@ -101,10 +102,11 @@ function inspectUrl(input: string, inRule = false) {
     const expression = (stage[1] ?? stage[2] ?? '').trim().replace(/^return[ \t]+/, '').replace(/;$/, '').trim()
     const literal = readUrlLiteral(expression)
     const suffix = stage[1] === undefined ? '' : input.slice(stage.index + stage[0].length).trim()
-    if (literal === undefined || /<js>|@js:/i.test(suffix)) {
+    if ((literal === undefined && !suffix) || /<js>|@js:/i.test(suffix)) {
       return { javascript: true, webView: false }
     }
-    rule = suffix ? suffix.replaceAll('@result', () => literal) : literal
+    // A paired stage can leave the URL dynamic while the suffix fixes its options.
+    rule = suffix ? suffix.replaceAll('@result', () => literal ?? dynamic) : literal ?? input
   }
   const inline = /^\s*\{\{([\s\S]*)\}\}\s*$/.exec(rule)
   const inlineLiteral = inline ? readUrlLiteral(inline[1]!.trim()) : undefined
@@ -114,7 +116,6 @@ function inspectUrl(input: string, inRule = false) {
 
   // Replace inline expressions before parsing the options, just as the URL
   // analyzer does. A dynamic webView value has no statically known truth value.
-  const dynamic = '__reader_next_dynamic_value__'
   const substituted = rule.replace(template, dynamic)
   const boundary = /,\s*(?=\{)/.exec(substituted)
   if (!boundary) return { javascript: staticScript || hasScript(rule), webView: false }
