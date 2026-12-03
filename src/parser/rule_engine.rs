@@ -1,14 +1,13 @@
-use crate::crawler::url_analyzer::webview_link;
 use crate::model::rule::{BookInfoRule, SearchRule, TocRule};
 use crate::model::{
     book::Book, book_chapter::BookChapter, book_source::BookSource, search::SearchBook,
 };
 use crate::parser::{
     html,
-    js::{eval_js, eval_js_with_bindings, with_js_lib},
+    js::{eval_js, eval_js_with_bindings, with_book_source},
     jsonpath,
 };
-use crate::util::text::{apply_regex_replace, normalize_source_url};
+use crate::util::text::{apply_regex_replace, normalize_source_url, split_url_options};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use sxd_xpath::{Context as XPathContext, Factory as XPathFactory, Value as XPathValue};
@@ -86,7 +85,7 @@ impl RuleEngine {
     }
 
     pub fn search_books(&self, source: &BookSource, body: &str, base_url: &str) -> Vec<SearchBook> {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source.rule_search.clone().unwrap_or_default();
             let (list_rule, reverse) = normalize_list_rule(rule.book_list.as_deref().unwrap_or(""));
             let mode = self.detect_mode(list_rule, body);
@@ -128,7 +127,7 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> Vec<SearchBook> {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source
                 .rule_explore
                 .clone()
@@ -167,7 +166,7 @@ impl RuleEngine {
         base_url: &str,
         book_url: &str,
     ) -> Book {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source.rule_book_info.clone().unwrap_or_default();
             let mut context = HashMap::new();
 
@@ -207,7 +206,7 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> (Vec<BookChapter>, Vec<String>) {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source.rule_toc.clone().unwrap_or_default();
             let mut context = HashMap::new();
             let (list_rule, reverse) =
@@ -259,7 +258,11 @@ impl RuleEngine {
     }
 
     pub fn content(&self, source: &BookSource, body: &str, base_url: &str) -> String {
-        with_js_lib(source.js_lib.as_deref(), || {
+        self.try_content(source, body, base_url).unwrap_or_default()
+    }
+
+    pub fn try_content(&self, source: &BookSource, body: &str, base_url: &str) -> anyhow::Result<String> {
+        with_book_source(source, || {
             let rule = source.rule_content.clone().unwrap_or_default();
             let mut content_body = body.to_string();
 
@@ -286,37 +289,39 @@ impl RuleEngine {
                     ParseMode::Js
                 ) {
                     let script = self.strip_mode_prefix(&content_rule);
-                    if let Ok(res) = eval_js(script, &content_body, base_url) {
-                        return res;
-                    }
+                    return eval_js(script, &content_body, base_url)
+                        .map_err(|error| error.context("chapter content JavaScript failed"));
                 }
 
-                let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
-
-                let mode = self.detect_mode(&content_rule, &content_body);
-                let mut content = match mode {
-                    ParseMode::JsonPath => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&content_body) {
-                            jsonpath::jsonpath_first_string(
-                                &v,
-                                self.strip_mode_prefix(&content_rule),
-                            )
-                            .unwrap_or_default()
-                        } else {
-                            String::new()
+                let rendered = render_json_content_template(
+                    self.strip_mode_prefix(&content_rule),
+                    &content_body,
+                    base_url,
+                );
+                let mut content = if let Some(rendered) = rendered {
+                    rendered
+                } else {
+                    let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
+                    let mode = self.detect_mode(&content_rule, &content_body);
+                    match mode {
+                        ParseMode::JsonPath => {
+                            let value: Value = serde_json::from_str(&content_body)
+                                .map_err(|error| anyhow::Error::new(error).context("chapter content is not valid JSON"))?;
+                            jsonpath::jsonpath_first_string(&value, self.strip_mode_prefix(&content_rule))
+                                .unwrap_or_default()
                         }
-                    }
-                    ParseMode::XPath => {
-                        html::select_xpath(&content_body, self.strip_mode_prefix(&content_rule))
-                            .first()
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                    _ => {
-                        let doc = html::parse_document(&content_body);
-                        let result =
-                            html::select_all_text(&doc, self.strip_mode_prefix(&content_rule));
-                        result.unwrap_or_default()
+                        ParseMode::XPath => {
+                            html::select_xpath(&content_body, self.strip_mode_prefix(&content_rule))
+                                .first()
+                                .cloned()
+                                .unwrap_or_default()
+                        }
+                        _ => {
+                            let doc = html::parse_document(&content_body);
+                            let result =
+                                html::select_all_text(&doc, self.strip_mode_prefix(&content_rule));
+                            result.unwrap_or_default()
+                        }
                     }
                 };
 
@@ -324,10 +329,10 @@ impl RuleEngine {
                     content = apply_legado_regex(&content, replace);
                 }
 
-                return content;
+                return Ok(content);
             }
 
-            String::new()
+            Ok(String::new())
         })
     }
 
@@ -1428,9 +1433,11 @@ fn pick_json_field(v: &Value, rule: Option<&str>) -> Option<String> {
 }
 
 fn resolve_fetch_url(base: &str, url: &str) -> String {
-    match webview_link(url) {
-        Some((identity, options)) => format!("{},{}", resolve_url(base, identity), options),
-        None => resolve_url(base, url),
+    let (identity, options) = split_url_options(url);
+    let resolved = resolve_url(base, identity);
+    match options {
+        Some(options) => format!("{resolved},{options}"),
+        None => resolved,
     }
 }
 fn resolve_url(base: &str, url: &str) -> String {
@@ -1460,6 +1467,22 @@ fn resolve_url(base: &str, url: &str) -> String {
             format!("{}/{}", base, url.trim_start_matches('/'))
         }
     }
+}
+
+fn render_json_content_template(rule: &str, body: &str, base_url: &str) -> Option<String> {
+    let rule = rule.trim();
+    // HTML templates are output, unlike selectors that are applied to the resulting page.
+    if !rule.starts_with('<') || !rule.contains('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    if rule.contains("{{") {
+        return Some(interpolate_json_templates(rule, &value, base_url, &HashMap::new()));
+    }
+    if rule.contains("{$") {
+        return jsonpath::jsonpath_first_string(&value, rule);
+    }
+    None
 }
 
 fn interpolate_json_templates(

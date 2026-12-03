@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::model::rule::{BookInfoRule, ContentRule, ExploreRule, ReviewRule, SearchRule, TocRule};
+use crate::util::text::split_url_options;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -269,6 +270,15 @@ fn migrate_rule_object(obj: &mut Map<String, Value>, target: &str, fields: &[(&s
 }
 
 fn convert_legacy_url_rule(raw: &str) -> String {
+    // Legacy brace and marker conversion must not rewrite modern JSON or JavaScript.
+    if split_url_options(raw).1.is_some()
+        || raw.contains("{{")
+        || raw.contains("@js:")
+        || raw.contains("<js>")
+    {
+        return raw.to_string();
+    }
+
     let mut url = raw.to_string();
     let mut option = Map::new();
 

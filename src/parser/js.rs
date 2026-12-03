@@ -1,3 +1,4 @@
+use crate::model::book_source::BookSource;
 use crate::util::hash::md5_hex;
 use crate::util::text::{apply_regex_replace, strip_whitespace};
 use aes::Aes128;
@@ -13,13 +14,16 @@ use serde_json::Value as JsonValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+type SourceScriptValues = HashMap<(String, String), String>;
+static JS_KV: Lazy<Mutex<SourceScriptValues>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
+        .timeout(Duration::from_secs(10))
         .cookie_store(true)
         .gzip(true)
         .brotli(true)
@@ -27,17 +31,10 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .build()
         .expect("failed to build JS HTTP client")
 });
-static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| {
-    let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get("__device_id") {
-        return existing.clone();
-    }
-    let generated = Uuid::new_v4().to_string();
-    map.insert("__device_id".to_string(), generated.clone());
-    generated
-});
+static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| Uuid::new_v4().to_string());
 type Aes128CbcDecryptor = cbc::Decryptor<Aes128>;
 thread_local! {
+    static ACTIVE_SOURCE_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_JS_LIB: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -45,6 +42,15 @@ pub fn with_js_lib<T>(js_lib: Option<&str>, f: impl FnOnce() -> T) -> T {
     ACTIVE_JS_LIB.with(|cell| {
         let previous = cell.replace(js_lib.map(|value| value.to_string()));
         let result = f();
+        cell.replace(previous);
+        result
+    })
+}
+
+pub fn with_book_source<T>(source: &BookSource, f: impl FnOnce() -> T) -> T {
+    ACTIVE_SOURCE_KEY.with(|cell| {
+        let previous = cell.replace(Some(source.book_source_url.clone()));
+        let result = with_js_lib(source.js_lib.as_deref(), f);
         cell.replace(previous);
         result
     })
@@ -110,6 +116,9 @@ fn eval_js_inner_with_source(
     bindings: Option<&HashMap<String, JsonValue>>,
 ) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    rt.set_memory_limit(64 * 1024 * 1024);
     let ctx = Context::full(&rt)?;
     ctx.with(|ctx| {
         let globals = ctx.globals();
@@ -133,10 +142,13 @@ fn eval_js_inner_with_source(
         globals.set("url", base_url_value)?;
 
         // Stubs for Legado compatibility
-        let source_key_val = source_key.unwrap_or("").to_string();
+        let source_key_val = source_key.map(str::to_owned)
+            .or_else(|| ACTIVE_SOURCE_KEY.with(|cell| cell.borrow().clone()))
+            .unwrap_or_default();
         let source_obj = Object::new(ctx.clone())?;
         let sk_clone = source_key_val.clone();
-        source_obj.set("key", source_key_val)?;
+        source_obj.set("key", source_key_val.as_str())?;
+        source_obj.set("bookSourceUrl", source_key_val.as_str())?;
         source_obj.set("getKey", Func::new(move || sk_clone.clone()))?;
         globals.set("source", source_obj)?;
 
@@ -150,18 +162,11 @@ fn eval_js_inner_with_source(
         let cache_obj = Object::new(ctx.clone())?;
         cache_obj.set(
             "get",
-            Func::new(|key: String| -> Option<String> {
-                let map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&key).cloned()
-            }),
+            Func::new(script_value_reader(source_key_val.clone())),
         )?;
         cache_obj.set(
             "put",
-            Func::new(|key: String, val: String| -> bool {
-                let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert(key, val);
-                true
-            }),
+            Func::new(script_value_writer(source_key_val.clone())),
         )?;
         globals.set("cache", cache_obj)?;
 
@@ -261,18 +266,11 @@ fn eval_js_inner_with_source(
 
         globals.set(
             "kv_get",
-            Func::new(|key: String| -> Option<String> {
-                let map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&key).cloned()
-            }),
+            Func::new(script_value_reader(source_key_val.clone())),
         )?;
         globals.set(
             "kv_put",
-            Func::new(|key: String, val: String| -> bool {
-                let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert(key, val);
-                true
-            }),
+            Func::new(script_value_writer(source_key_val.clone())),
         )?;
         globals.set(
             "regex_replace",
@@ -321,6 +319,17 @@ fn eval_js_inner_with_source(
         };
         Ok(result)
     })
+}
+
+fn script_value_reader(source: String) -> impl Fn(String) -> Option<String> {
+    move |key| JS_KV.lock().unwrap_or_else(|e| e.into_inner()).get(&(source.clone(), key)).cloned()
+}
+
+fn script_value_writer(source: String) -> impl Fn(String, String) -> bool {
+    move |key, value| {
+        JS_KV.lock().unwrap_or_else(|e| e.into_inner()).insert((source.clone(), key), value);
+        true
+    }
 }
 
 fn java_aes_base64_decode_to_string(input: &str, key: &str, algorithm: &str, iv: &str) -> String {

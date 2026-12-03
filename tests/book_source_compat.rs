@@ -701,3 +701,178 @@ fn explore_kinds_accept_relaxed_angle_item_objects() {
         Some(&json!(0.25))
     );
 }
+
+#[tokio::test]
+async fn json_chapter_post_and_templated_content_survive_the_reading_pipeline() {
+    let app = Router::new()
+        .route("/search", get(|| async {
+            axum::Json(json!({"books":[{"id":7,"name":"Fixture book"}]}))
+        }))
+        .route("/books/7", get(|headers: HeaderMap| async move {
+            assert_eq!(headers.get("x-detail").unwrap(), "book-7");
+            axum::Json(json!({"book":{"id":7,"name":"Fixture book"}}))
+        }))
+        .route("/books/7/catalog", get(|| async {
+            axum::Json(json!({"chapters":[{"id":42,"title":"First chapter"}]}))
+        }))
+        .route("/read", axum::routing::post(|headers: HeaderMap, body: String| async move {
+            assert_eq!(headers.get("content-type").unwrap(), "application/json");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                json!({"chapterId":42,"nested":{"flags":[true,false],"markup":"<p>keep</p>"}})
+            );
+            axum::Json(json!({"data":{"html":"<em>Known chapter text</em>","note":"end"}}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = book_source_from_value(json!({
+        "bookSourceName":"Local compatibility fixture",
+        "bookSourceUrl":format!("http://{addr}"),
+        "searchUrl":"/search",
+        "ruleSearch":{
+            "bookList":"$.books[*]",
+            "name":"$.name",
+            "bookUrl":r#"/books/{{$.id}},{"headers":{"X-Detail":"book-{{$.id}}"}}"#
+        },
+        "ruleBookInfo":{"init":"$.book","name":"$.name","tocUrl":"/books/{{$.id}}/catalog"},
+        "ruleToc":{
+            "chapterList":"$.chapters[*]",
+            "chapterName":"$.title",
+            "chapterUrl":r#"/read,{"method":"POST","body":{"chapterId":{{$.id}},"nested":{"flags":[true,false],"markup":"<p>keep</p>"}}}"#
+        },
+        "ruleContent":{"content":"<article>{{$.data.html}}<span>{{JSON.parse(result).data.note.toUpperCase()}}</span></article>"}
+    }))
+    .unwrap();
+    let storage_dir = std::env::temp_dir().join(format!("reader-next-chapter-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(), RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")), storage_dir.to_str().unwrap(),
+    );
+    let books = service.search_book("default", &source, "fixture", 1).await.unwrap();
+    let book = service.get_book_info("default", &source, &books[0].book_url).await.unwrap();
+    let chapters = service.get_chapter_list("default", &source, book.toc_url.as_deref().unwrap()).await.unwrap();
+    assert_eq!(chapters[0].title, "First chapter");
+    let content = service.get_content("default", &book.book_url, &source, &chapters[0].url).await.unwrap();
+    assert_eq!(content, "<article><em>Known chapter text</em><span>END</span></article>");
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+}
+
+#[test]
+fn json_post_inference_respects_explicit_types_and_existing_form_encoding() {
+    let base = "https://fixture.invalid";
+    let source = BookSource { book_source_url: base.to_string(), ..Default::default() };
+    for (url, content_type, body) in [
+        (r#"/read,{"method":"POST","body":[{"chapterId":42},null]}"#, Some("application/json"), r#"[{"chapterId":42},null]"#),
+        (r#"/read,{"method":"POST","body":"[1,2]"}"#, Some("application/json"), "[1,2]"),
+        (r#"/read,{"method":"POST","headers":{"content-type":"text/plain"},"body":{"id":42}}"#, Some("text/plain"), r#"{"id":42}"#),
+        (r#"/read,{"method":"POST","body":"title=章节&number=42"}"#, None, "title=%E7%AB%A0%E8%8A%82&number=42"),
+        (r#"/read,{"method":"POST","body":"{invalid"}"#, None, "{invalid"),
+    ] {
+        let spec = analyze_url(url, "", 1, base, &source).unwrap();
+        assert_eq!(spec.method, HttpMethod::POST);
+        assert_eq!(spec.body.as_deref(), Some(body));
+        assert_eq!(
+            spec.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()),
+            content_type,
+        );
+    }
+    assert!(analyze_url("/read,{invalid", "", 1, base, &source).is_err());
+}
+
+#[test]
+fn rule_scripts_bind_source_and_keep_library_and_cache_values_scoped() {
+    use reader_next::parser::js::{eval_js, with_book_source};
+
+    let first = BookSource {
+        book_source_url: "https://source-a.invalid".into(),
+        js_lib: Some("function decorate(value) { return [source.getKey(), value]; }".into()),
+        ..Default::default()
+    };
+    let second = BookSource {
+        book_source_url: "https://source-b.invalid".into(),
+        ..Default::default()
+    };
+    with_book_source(&first, || {
+        assert_eq!(
+            eval_js(
+                "cache.put('fixture', 'A'); decorate(result)",
+                "payload",
+                "https://source-a.invalid/chapter",
+            )
+            .unwrap(),
+            r#"["https://source-a.invalid","payload"]"#
+        );
+    });
+    with_book_source(&second, || {
+        assert_eq!(
+            eval_js(
+                "({url: source.bookSourceUrl, value: cache.get('fixture') ?? null, helper: typeof decorate})",
+                "",
+                "https://source-b.invalid/chapter",
+            )
+            .unwrap(),
+            r#"{"url":"https://source-b.invalid","value":null,"helper":"undefined"}"#
+        );
+    });
+    with_book_source(&first, || {
+        assert_eq!(eval_js("kv_get('fixture')", "", "").unwrap(), "A");
+    });
+}
+
+#[test]
+fn content_rule_failure_is_distinct_from_an_empty_result() {
+    let engine = RuleEngine::new().unwrap();
+    let mut source = BookSource {
+        rule_content: Some(ContentRule {
+            content: Some("$.data.text".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(engine.try_content(&source, "{}", "").unwrap(), "");
+    assert!(engine.try_content(&source, "<html>Wrong upstream format</html>", "").is_err());
+    source.rule_content.as_mut().unwrap().content = Some("@js: throw new Error('fixture')".into());
+    assert!(engine.try_content(&source, "payload", "").unwrap_err().to_string().contains("chapter content JavaScript"));
+    source.rule_content.as_mut().unwrap().content = Some("<p>{$.data.text}</p>".into());
+    assert_eq!(
+        engine.try_content(&source, r#"{"data":{"text":"Chapter text"}}"#, "").unwrap(),
+        "<p>Chapter text</p>"
+    );
+}
+
+#[tokio::test]
+async fn imported_modern_request_rules_and_scripts_survive_storage_and_export() {
+    use reader_next::service::book_source_service::BookSourceService;
+    use reader_next::storage::db::{init_pool, repo::BookSourceRepo};
+
+    let fixture = json!({
+        "bookSourceUrl": "https://storage-fixture.invalid",
+        "bookSourceName": "Storage fixture",
+        "searchUrl": r#"/search,{"method":"POST","body":{"q":"{{key}}","filters":{"a":1,"b":2}}}"#,
+        "exploreUrl": r#"@js: JSON.stringify([{title: "New", url: "/new"}])"#,
+        "loginUrl": r#"<js>function login() { return {ok: true, label: 'searchKey'}; }</js>"#,
+        "header": r#"{"Accept":"application/json","X-Test":"fixture"}"#,
+        "jsLib": "function formatName(value) { return value.toUpperCase(); }",
+        "ruleSearch": {"bookList":"$.data[*]", "name":"$.name@js: formatName(result)"},
+        "ruleToc": {"chapterUrl":r#"/read,{"method":"POST","body":{"id":{{$.id}},"flags":[true,false]}}"#},
+        "ruleContent": {"content":"<p>{{$.data.text}}</p>"}
+    });
+    let source = book_source_from_value(fixture.clone()).unwrap();
+    let pool = init_pool("sqlite::memory:").await.unwrap();
+    let service = BookSourceService::new(BookSourceRepo::new(pool), ".");
+    service.save("compat-fixture", source.clone()).await.unwrap();
+    let reloaded = service.get("compat-fixture", &source.book_source_url).await.unwrap().unwrap();
+    let rows = service.list("compat-fixture").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let reloaded = serde_json::to_value(reloaded).unwrap();
+    let exported = serde_json::to_value(&rows[0]).unwrap();
+    assert_eq!(reloaded, exported);
+    for key in ["searchUrl", "exploreUrl", "loginUrl", "header", "jsLib"] {
+        assert_eq!(exported[key], fixture[key], "{key}");
+    }
+    assert_eq!(exported["ruleSearch"]["name"], fixture["ruleSearch"]["name"]);
+    assert_eq!(exported["ruleToc"]["chapterUrl"], fixture["ruleToc"]["chapterUrl"]);
+    assert_eq!(exported["ruleContent"]["content"], fixture["ruleContent"]["content"]);
+}

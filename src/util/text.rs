@@ -42,3 +42,17 @@ pub fn repair_encoded_url(input: &str) -> String {
         .replace("%23", "#")
         .replace("%23", "#")
 }
+pub(crate) fn split_url_options(rule: &str) -> (&str, Option<&str>) {
+    for (idx, ch) in rule.char_indices() {
+        if ch != ',' {
+            continue;
+        }
+        let after = &rule[idx + ch.len_utf8()..];
+        let trimmed = after.trim_start();
+        if trimmed.starts_with('{') {
+            let option_start = rule.len() - trimmed.len();
+            return (rule[..idx].trim_end(), Some(&rule[option_start..]));
+        }
+    }
+    (rule, None)
+}

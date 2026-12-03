@@ -11,7 +11,7 @@ use crate::model::{
     book_source::{BookSource, ExploreKind},
     search::SearchBook,
 };
-use crate::parser::js::{eval_js, eval_js_with_bindings, with_js_lib};
+use crate::parser::js::{eval_js, eval_js_with_bindings, with_book_source};
 use crate::parser::rule_engine::RuleEngine;
 use crate::storage::cache::file_cache::FileCache;
 use crate::util::hash::md5_hex;
@@ -419,7 +419,7 @@ impl BookService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            Some(with_js_lib(source.js_lib.as_deref(), || {
+            Some(with_book_source(source, || {
                 eval_js(login_check_js, &res.body, &res.url).unwrap_or_default()
             }))
         } else {
@@ -808,6 +808,9 @@ impl BookService {
             let res = self
                 .fetch_source_url(user_ns, source, &current_url)
                 .await?;
+            if !res.is_successful {
+                return Err(AppError::Upstream(format!("chapter content request returned HTTP {}", res.status)));
+            }
             let rendered = self.remote_webview.is_some() && webview_link(&current_url).is_some();
             let page_url = if rendered {
                 res.url.as_str()
@@ -818,7 +821,8 @@ impl BookService {
                 chapter_site_url.clone_from(&res.url);
             }
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
-            let content = self.parser.content(source, &res.body, &res.url);
+            let content = self.parser.try_content(source, &res.body, &res.url)
+                .map_err(|error| AppError::BadRequest(error.to_string()))?;
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {
@@ -1553,7 +1557,7 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> FetchRespons
         return res;
     };
 
-    with_js_lib(source.js_lib.as_deref(), || {
+    with_book_source(source, || {
         let str_response = StrResponse::from(res.clone());
         let mut bindings = HashMap::new();
         bindings.insert(
@@ -1594,7 +1598,7 @@ fn parse_explore_kinds(source: &BookSource) -> Result<Vec<ExploreKind>, AppError
         return Ok(Vec::new());
     };
 
-    let text = with_js_lib(source.js_lib.as_deref(), || {
+    let text = with_book_source(source, || {
         if let Some(script) = raw.strip_prefix("@js:") {
             eval_js(script, "", &source.book_source_url).map_err(AppError::Internal)
         } else if let Some(script) = raw
