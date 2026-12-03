@@ -124,9 +124,9 @@ jobs:
           IMAGE_TAGS: ${{ needs.tags.outputs.tags }}
         run: |
           set -euo pipefail
-          if [[ $IMAGE_TAGS == 1.2.1 ]]; then
-            if result=$(docker buildx imagetools inspect "$IMAGE_NAME:1.2.1" 2>&1); then
-              echo "Reader 1.2.1 is already published; compare the existing digest before resuming." >&2
+          if [[ $IMAGE_TAGS == 1.2.1 || $IMAGE_TAGS == 1.2.2 ]]; then
+            if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$IMAGE_TAGS" 2>&1); then
+              echo "Reader $IMAGE_TAGS is already published; compare the existing digest before resuming." >&2
               exit 1
             fi
             if ! grep -Eqi 'not found|manifest unknown' <<< "$result"; then

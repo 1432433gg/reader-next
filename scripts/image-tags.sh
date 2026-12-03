@@ -8,7 +8,7 @@ extra=${3:-}
 if [[ $ref =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     version=${BASH_REMATCH[1]}
     printf '%s\n' "$version"
-    if [[ $version == 1.2.1 ]]; then
+    if [[ $version == 1.2.1 || $version == 1.2.2 ]]; then
         exit 0
     fi
     printf 'latest\n'

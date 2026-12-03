@@ -16,7 +16,7 @@ Usage:
 Behavior:
   - If version is provided: release that exact version.
   - If version is omitted: auto-bump latest git tag with patch (+1).
-  - 1.2.1 must be given explicitly and version files must already match the reviewed commit.
+  - 1.2.1 and 1.2.2 must be given explicitly and version files must already match the reviewed commit.
   - Docker image is published by .github/workflows/docker-publish.yml after the tag is pushed.
   - Default Docker repo: ghcr.io/1432433gg/reader-next
 USAGE
@@ -105,12 +105,16 @@ fi
 
 TAG="v${SEMVER}"
 MAKE_LATEST=true
-if [[ $SEMVER == 1.2.1 ]]; then
+release_flags=()
+if [[ $SEMVER == 1.2.1 || $SEMVER == 1.2.2 ]]; then
   if [[ -z $INPUT_VERSION ]]; then
-    echo "Specify 1.2.1 explicitly to select the numeric test release." >&2
+    echo "Specify $SEMVER explicitly to select the numeric test release." >&2
     exit 1
   fi
   MAKE_LATEST=false
+fi
+if [[ $SEMVER == 1.2.2 ]]; then
+  release_flags+=(--prerelease)
 fi
 current_branch="$(git branch --show-current)"
 if [[ -z $current_branch ]]; then
@@ -159,8 +163,9 @@ update_cargo_version() {
 if [[ $MAKE_LATEST == false ]]; then
   if ! awk -v version="$SEMVER" '/^\[package\]$/ { pkg=1; next } /^\[/ { pkg=0 } pkg && $0 == "version = \"" version "\"" { ok=1 } END { exit !ok }' Cargo.toml ||
      ! awk -v version="$SEMVER" '$0 == "name = \"reader-next\"" { getline; ok=($0 == "version = \"" version "\"") } END { exit !ok }' Cargo.lock ||
-     ! node -e 'const v=process.argv[1], p=require("./frontend/package.json"), l=require("./frontend/package-lock.json"); process.exit([p.version, l.version, l.packages[""].version].every(x => x===v) ? 0 : 1)' "$SEMVER"; then
-    echo "The reviewed 1.2.1 commit must already contain matching version files." >&2
+     ! node -e 'const v=process.argv[1], p=require("./frontend/package.json"), l=require("./frontend/package-lock.json"); process.exit([p.version, l.version, l.packages[""].version].every(x => x===v) ? 0 : 1)' "$SEMVER" ||
+     ! grep -Fq "org.opencontainers.image.version=\"$SEMVER\"" Dockerfile; then
+    echo "The reviewed $SEMVER commit must already contain matching version files." >&2
     exit 1
   fi
 else
@@ -199,6 +204,7 @@ gh release create "$TAG" \
   --verify-tag \
   --title "$SEMVER" \
   --latest="$MAKE_LATEST" \
+  "${release_flags[@]}" \
   --generate-notes
 
 echo "Release completed: $TAG"
