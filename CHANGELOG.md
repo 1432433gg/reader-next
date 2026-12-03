@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3
+
+Reader Next 1.2.3 测试版改进 Reader 3.0 书源兼容性，并修复书源脚本出错时误返回空结果的问题。
+
+- 兼容混用新旧语法的书源请求，保留旧式请求头和 POST 正文，并为未声明类型的 JSON 对象和数组正文补上 `application/json`。
+- 改进 JSON 规则、内联 JavaScript 和相对链接处理，已用原始「松鹤庭沐」书源验证搜索、目录和正文读取。
+- 搜索标题、链接或章节脚本出错时给出对应错误。章节失败后可以重试，只有成功正文进入缓存。
+- Reader 镜像 `ghcr.io/1432433gg/reader-next:1.2.3`
+- 支持 `linux/amd64` 和 `linux/arm64`
+
 ## 1.2.2
 
 - 书源管理和导入预览增加 Standard、JavaScript、WebView 标签，支持按名称、地址或标签搜索及按类型筛选。

@@ -16,7 +16,7 @@ Usage:
 Behavior:
   - If version is provided: release that exact version.
   - If version is omitted: auto-bump latest git tag with patch (+1).
-  - 1.2.1 and 1.2.2 must be given explicitly and version files must already match the reviewed commit.
+  - 1.2.1, 1.2.2, and 1.2.3 must be given explicitly and version files must already match the reviewed commit.
   - Docker image is published by .github/workflows/docker-publish.yml after the tag is pushed.
   - Default Docker repo: ghcr.io/1432433gg/reader-next
 USAGE
@@ -106,15 +106,24 @@ fi
 TAG="v${SEMVER}"
 MAKE_LATEST=true
 release_flags=()
-if [[ $SEMVER == 1.2.1 || $SEMVER == 1.2.2 ]]; then
+if [[ $SEMVER == 1.2.1 || $SEMVER == 1.2.2 || $SEMVER == 1.2.3 ]]; then
   if [[ -z $INPUT_VERSION ]]; then
     echo "Specify $SEMVER explicitly to select the numeric test release." >&2
     exit 1
   fi
   MAKE_LATEST=false
 fi
-if [[ $SEMVER == 1.2.2 ]]; then
+if [[ $SEMVER == 1.2.2 || $SEMVER == 1.2.3 ]]; then
   release_flags+=(--prerelease)
+fi
+notes_flags=(--generate-notes)
+if [[ $SEMVER == 1.2.3 ]]; then
+  notes="$(awk -v heading="## $SEMVER" '$0 == heading { section=1; next } section && /^## / { exit } section { print }' CHANGELOG.md)"
+  if [[ -z ${notes//[[:space:]]/} ]]; then
+    echo "Missing changelog entry for $SEMVER." >&2
+    exit 1
+  fi
+  notes_flags=(--notes "$notes")
 fi
 current_branch="$(git branch --show-current)"
 if [[ -z $current_branch ]]; then
@@ -205,7 +214,7 @@ gh release create "$TAG" \
   --title "$SEMVER" \
   --latest="$MAKE_LATEST" \
   "${release_flags[@]}" \
-  --generate-notes
+  "${notes_flags[@]}"
 
 echo "Release completed: $TAG"
 echo "GitHub release: https://github.com/1432433gg/reader-next/releases/tag/${TAG}"

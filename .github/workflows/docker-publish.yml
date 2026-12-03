@@ -124,7 +124,7 @@ jobs:
           IMAGE_TAGS: ${{ needs.tags.outputs.tags }}
         run: |
           set -euo pipefail
-          if [[ $IMAGE_TAGS == 1.2.1 || $IMAGE_TAGS == 1.2.2 ]]; then
+          if [[ $IMAGE_TAGS == 1.2.1 || $IMAGE_TAGS == 1.2.2 || $IMAGE_TAGS == 1.2.3 ]]; then
             if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$IMAGE_TAGS" 2>&1); then
               echo "Reader $IMAGE_TAGS is already published; compare the existing digest before resuming." >&2
               exit 1
