@@ -1,8 +1,8 @@
 use crate::crawler::fetcher::{HttpMethod, RequestSpec};
 use crate::error::error::AppError;
 use crate::model::book_source::BookSource;
-use crate::parser::js::{eval_js, eval_js_url, with_js_lib};
-use crate::util::text::normalize_source_url;
+use crate::parser::js::{eval_js, eval_js_url, with_book_source};
+use crate::util::text::{normalize_source_url, split_url_options};
 use encoding_rs::Encoding;
 use regex::Regex;
 use serde_json::Value;
@@ -23,7 +23,7 @@ pub fn analyze_url(
     base_url: &str,
     source: &BookSource,
 ) -> Result<RequestSpec, AppError> {
-    with_js_lib(source.js_lib.as_deref(), || {
+    with_book_source(source, || {
         let base_url = strip_url_options(&normalize_source_url(base_url)).to_string();
         let mut rule_url = m_url.to_string();
         let mut header_spec = source_header_spec(source)?;
@@ -31,9 +31,8 @@ pub fn analyze_url(
         rule_url = eval_url_js_segments(&rule_url, key, page, &source.book_source_url, &base_url)?;
         rule_url = replace_inline_js(&rule_url, key, page, &source.book_source_url, &base_url)?;
         rule_url = replace_legacy_placeholders(&rule_url, key, page);
-        rule_url = replace_page_choices(&rule_url, page);
-
         let (url_part, options) = split_url_options(&rule_url);
+        let url_part = replace_page_choices(url_part, page);
         let mut url = absolute_url(&base_url, url_part.trim());
         let mut method = HttpMethod::GET;
         let mut body = None;
@@ -98,6 +97,11 @@ pub fn analyze_url(
         url = encode_get_query(&url, charset.as_deref());
         if matches!(method, HttpMethod::POST) {
             if let Some(raw_body) = body.take() {
+                if !has_header(&header_spec.headers, "content-type")
+                    && matches!(serde_json::from_str::<Value>(&raw_body), Ok(Value::Object(_) | Value::Array(_)))
+                {
+                    header_spec.headers.push(("Content-Type".to_string(), "application/json".to_string()));
+                }
                 body = Some(encode_post_body(
                     &raw_body,
                     charset.as_deref(),
@@ -396,21 +400,6 @@ fn replace_page_choices(rule: &str, page: i32) -> String {
             .to_string()
     })
     .into_owned()
-}
-
-fn split_url_options(rule: &str) -> (&str, Option<&str>) {
-    for (idx, ch) in rule.char_indices() {
-        if ch != ',' {
-            continue;
-        }
-        let after = &rule[idx + ch.len_utf8()..];
-        let trimmed = after.trim_start();
-        if trimmed.starts_with('{') {
-            let option_start = rule.len() - trimmed.len();
-            return (rule[..idx].trim_end(), Some(&rule[option_start..]));
-        }
-    }
-    (rule, None)
 }
 
 /// Split an explicitly marked render link without consuming its request options.

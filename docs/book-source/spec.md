@@ -406,7 +406,7 @@ L3 实现 MUST 提供等价请求能力：
 4. 普通 HTTP：
    - POST + form：使用 form body。
    - POST + body + Content-Type：按 Content-Type 构造 body。
-   - POST + body + 无 Content-Type：按 JSON body。
+   - POST + JSON 对象或数组 body + 无 Content-Type：发送原 JSON，自动使用 `application/json`。显式 Content-Type 优先。普通表单仍使用表单编码。
    - GET：使用 `urlNoQuery` 和 encoded query。
 5. 若响应 Content-Type 匹配 XML，且 body 不以 `<?xml` 开头，给 body 前补 `<?xml version="1.0"?>`。
 

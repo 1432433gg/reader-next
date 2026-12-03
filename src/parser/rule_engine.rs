@@ -1,14 +1,13 @@
-use crate::crawler::url_analyzer::webview_link;
 use crate::model::rule::{BookInfoRule, SearchRule, TocRule};
 use crate::model::{
     book::Book, book_chapter::BookChapter, book_source::BookSource, search::SearchBook,
 };
 use crate::parser::{
     html,
-    js::{eval_js, eval_js_with_bindings, with_js_lib},
+    js::{eval_js, eval_js_with_bindings, eval_json_rule_js, with_book_source},
     jsonpath,
 };
-use crate::util::text::{apply_regex_replace, normalize_source_url};
+use crate::util::text::{apply_regex_replace, normalize_source_url, split_url_options};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use sxd_xpath::{Context as XPathContext, Factory as XPathFactory, Value as XPathValue};
@@ -86,13 +85,22 @@ impl RuleEngine {
     }
 
     pub fn search_books(&self, source: &BookSource, body: &str, base_url: &str) -> Vec<SearchBook> {
-        with_js_lib(source.js_lib.as_deref(), || {
+        self.try_search_books(source, body, base_url).unwrap_or_default()
+    }
+
+    pub fn try_search_books(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+    ) -> anyhow::Result<Vec<SearchBook>> {
+        with_book_source(source, || {
             let rule = source.rule_search.clone().unwrap_or_default();
             let (list_rule, reverse) = normalize_list_rule(rule.book_list.as_deref().unwrap_or(""));
             let mode = self.detect_mode(list_rule, body);
             let mut results = match mode {
                 ParseMode::JsonPath => {
-                    self.search_books_json(source, body, base_url, &rule, list_rule)
+                    self.search_books_json(source, body, base_url, &rule, list_rule)?
                 }
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
@@ -118,7 +126,7 @@ impl RuleEngine {
             if reverse {
                 results.reverse();
             }
-            results
+            Ok(results)
         })
     }
 
@@ -128,7 +136,7 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> Vec<SearchBook> {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source
                 .rule_explore
                 .clone()
@@ -142,7 +150,7 @@ impl RuleEngine {
             let mode = self.detect_mode(list_rule, body);
             let mut results = match mode {
                 ParseMode::JsonPath => {
-                    self.search_books_json(source, body, base_url, &rule, list_rule)
+                    self.search_books_json(source, body, base_url, &rule, list_rule).unwrap_or_default()
                 }
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
@@ -167,7 +175,7 @@ impl RuleEngine {
         base_url: &str,
         book_url: &str,
     ) -> Book {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source.rule_book_info.clone().unwrap_or_default();
             let mut context = HashMap::new();
 
@@ -207,7 +215,7 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> (Vec<BookChapter>, Vec<String>) {
-        with_js_lib(source.js_lib.as_deref(), || {
+        with_book_source(source, || {
             let rule = source.rule_toc.clone().unwrap_or_default();
             let mut context = HashMap::new();
             let (list_rule, reverse) =
@@ -259,7 +267,11 @@ impl RuleEngine {
     }
 
     pub fn content(&self, source: &BookSource, body: &str, base_url: &str) -> String {
-        with_js_lib(source.js_lib.as_deref(), || {
+        self.try_content(source, body, base_url).unwrap_or_default()
+    }
+
+    pub fn try_content(&self, source: &BookSource, body: &str, base_url: &str) -> anyhow::Result<String> {
+        with_book_source(source, || {
             let rule = source.rule_content.clone().unwrap_or_default();
             let mut content_body = body.to_string();
 
@@ -286,37 +298,39 @@ impl RuleEngine {
                     ParseMode::Js
                 ) {
                     let script = self.strip_mode_prefix(&content_rule);
-                    if let Ok(res) = eval_js(script, &content_body, base_url) {
-                        return res;
-                    }
+                    return eval_js(script, &content_body, base_url)
+                        .map_err(|error| error.context("chapter content JavaScript failed"));
                 }
 
-                let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
-
-                let mode = self.detect_mode(&content_rule, &content_body);
-                let mut content = match mode {
-                    ParseMode::JsonPath => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&content_body) {
-                            jsonpath::jsonpath_first_string(
-                                &v,
-                                self.strip_mode_prefix(&content_rule),
-                            )
-                            .unwrap_or_default()
-                        } else {
-                            String::new()
+                let rendered = render_json_content_template(
+                    self.strip_mode_prefix(&content_rule),
+                    &content_body,
+                    base_url,
+                );
+                let mut content = if let Some(rendered) = rendered {
+                    rendered
+                } else {
+                    let content_rule = self.process_inline_js(&content_rule, &content_body, base_url);
+                    let mode = self.detect_mode(&content_rule, &content_body);
+                    match mode {
+                        ParseMode::JsonPath => {
+                            let value: Value = serde_json::from_str(&content_body)
+                                .map_err(|error| anyhow::Error::new(error).context("chapter content is not valid JSON"))?;
+                            jsonpath::jsonpath_first_string(&value, self.strip_mode_prefix(&content_rule))
+                                .unwrap_or_default()
                         }
-                    }
-                    ParseMode::XPath => {
-                        html::select_xpath(&content_body, self.strip_mode_prefix(&content_rule))
-                            .first()
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                    _ => {
-                        let doc = html::parse_document(&content_body);
-                        let result =
-                            html::select_all_text(&doc, self.strip_mode_prefix(&content_rule));
-                        result.unwrap_or_default()
+                        ParseMode::XPath => {
+                            html::select_xpath(&content_body, self.strip_mode_prefix(&content_rule))
+                                .first()
+                                .cloned()
+                                .unwrap_or_default()
+                        }
+                        _ => {
+                            let doc = html::parse_document(&content_body);
+                            let result =
+                                html::select_all_text(&doc, self.strip_mode_prefix(&content_rule));
+                            result.unwrap_or_default()
+                        }
                     }
                 };
 
@@ -324,10 +338,10 @@ impl RuleEngine {
                     content = apply_legado_regex(&content, replace);
                 }
 
-                return content;
+                return Ok(content);
             }
 
-            String::new()
+            Ok(String::new())
         })
     }
 
@@ -816,15 +830,28 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
-    ) -> Vec<SearchBook> {
+    ) -> anyhow::Result<Vec<SearchBook>> {
         let v: Value = match serde_json::from_str(body) {
             Ok(v) => v,
-            Err(_) => return vec![],
+            Err(_) => return Ok(vec![]),
         };
         let items = jsonpath::jsonpath_query(&v, self.strip_mode_prefix(list_rule));
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let name = eval_field_json(rule.name.as_deref().unwrap_or(""), &item, base_url);
+        let mut failed_name = false;
+        for (row, item) in items.into_iter().enumerate() {
+            let name = match try_eval_field_json_with_ctx(
+                rule.name.as_deref().unwrap_or(""),
+                &item,
+                base_url,
+                &mut HashMap::new(),
+            ) {
+                Ok(name) => name,
+                Err(_) => {
+                    tracing::warn!(source = %source.book_source_name, row = row + 1, field = "name", "JSON search field JavaScript failed");
+                    failed_name = true;
+                    continue;
+                }
+            };
             let author = eval_field_json(rule.author.as_deref().unwrap_or(""), &item, base_url);
             let book_url = eval_field_json(rule.book_url.as_deref().unwrap_or(""), &item, base_url);
             let cover_url =
@@ -854,7 +881,10 @@ impl RuleEngine {
                 book_request_id: None,
             });
         }
-        out
+        if out.is_empty() && failed_name {
+            anyhow::bail!("JSON search result name JavaScript failed");
+        }
+        Ok(out)
     }
 }
 
@@ -1401,7 +1431,7 @@ fn select_json_scope(
         return v.clone();
     }
 
-    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx);
+    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx, None);
     let (pure_rule, _) = split_legado_regex(&interpolated);
     let (pure, _) = extract_js(&pure_rule);
     if pure.is_empty() {
@@ -1428,9 +1458,11 @@ fn pick_json_field(v: &Value, rule: Option<&str>) -> Option<String> {
 }
 
 fn resolve_fetch_url(base: &str, url: &str) -> String {
-    match webview_link(url) {
-        Some((identity, options)) => format!("{},{}", resolve_url(base, identity), options),
-        None => resolve_url(base, url),
+    let (identity, options) = split_url_options(url);
+    let resolved = resolve_url(base, identity);
+    match options {
+        Some(options) => format!("{resolved},{options}"),
+        None => resolved,
     }
 }
 fn resolve_url(base: &str, url: &str) -> String {
@@ -1462,48 +1494,62 @@ fn resolve_url(base: &str, url: &str) -> String {
     }
 }
 
+fn render_json_content_template(rule: &str, body: &str, base_url: &str) -> Option<String> {
+    let rule = rule.trim();
+    // HTML templates are output, unlike selectors that are applied to the resulting page.
+    if !rule.starts_with('<') || !rule.contains('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    if rule.contains("{{") {
+        return Some(interpolate_json_templates(rule, &value, base_url, &mut HashMap::new(), None));
+    }
+    if rule.contains("{$") {
+        return jsonpath::jsonpath_first_string(&value, rule);
+    }
+    None
+}
+
 fn interpolate_json_templates(
     rule: &str,
-    v: &Value,
+    value: &Value,
     base_url: &str,
-    ctx: &HashMap<String, String>,
+    ctx: &mut HashMap<String, String>,
+    prior: Option<&str>,
 ) -> String {
-    let re = regex::Regex::new(r"\{\{(.*?)\}\}").unwrap();
-    re.replace_all(rule, |caps: &regex::Captures| {
-        let expr = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-        if expr.is_empty() {
+    static TEMPLATE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)\{\{(@get:\{[^}]*\}|.*?)\}\}").unwrap()
+    });
+    TEMPLATE.replace_all(rule, |caps: &regex::Captures| {
+        let expression = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
+        if expression.is_empty() {
             return String::new();
         }
-
-        if let Some(key) = expr
-            .strip_prefix("@get:{")
-            .and_then(|s| s.strip_suffix('}'))
-        {
+        if let Some(key) = expression.strip_prefix("@get:{").and_then(|s| s.strip_suffix('}')) {
             return ctx.get(key.trim()).cloned().unwrap_or_default();
         }
-
-        if expr.starts_with('$') {
-            return pick_json_field(v, Some(expr)).unwrap_or_default();
+        if expression.starts_with('$') {
+            let (path, regex) = split_legado_regex(expression);
+            let selected = pick_json_field(value, Some(path.trim())).unwrap_or_default();
+            return match regex {
+                Some(regex) => apply_legado_regex(&selected, regex),
+                None => selected,
+            };
         }
-
-        if let Some(val) = ctx.get(expr) {
-            return val.clone();
+        if expression == "result" {
+            if let Some(prior) = prior {
+                return prior.to_owned();
+            }
         }
-
-        if let Some(val) = pick_json_field(v, Some(expr)) {
-            return val;
+        if let Some(local) = ctx.get(expression) {
+            return local.clone();
         }
-
-        match eval_js(
-            expr,
-            &serde_json::to_string(v).unwrap_or_default(),
-            base_url,
-        ) {
-            Ok(res) => res,
-            Err(_) => String::new(),
+        if let Some(selected) = pick_json_field(value, Some(expression)) {
+            return selected;
         }
-    })
-    .into_owned()
+        let json = value.to_string();
+        eval_json_rule_js(expression, prior.unwrap_or(&json), base_url, value, ctx).unwrap_or_default()
+    }).into_owned()
 }
 
 fn interpolate_common_templates(
@@ -1783,48 +1829,76 @@ fn xpath_eval_strings(node: sxd_xpath::nodeset::Node<'_>, xpath: &str) -> Vec<St
 
 fn eval_field_json_with_ctx(
     rule: &str,
-    v: &Value,
+    value: &Value,
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
-    if let Some(res) = try_put_get_json(rule, v, base_url, ctx) {
-        return Some(res);
-    }
-
-    let interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
-    let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
-    let (pure, js) = extract_js(&pure_rule);
-
-    let mut text = if pure.is_empty() {
-        "".to_string()
-    } else if pure.contains("{{") && pure.contains("}}") {
-        pure.to_string()
-    } else if pure.contains('/')
-        || pure.contains('?')
-        || pure.contains('&')
-        || pure.contains('=')
-        || pure.contains(',')
-    {
-        pure.to_string()
-    } else {
-        pick_json_field(v, Some(pure)).unwrap_or_default()
-    };
-
-    if let Some(script) = js {
-        if let Ok(res) = eval_js(script, &text, base_url) {
-            text = res;
+    match try_eval_field_json_with_ctx(rule, value, base_url, ctx) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("JSON field JavaScript failed");
+            None
         }
     }
+}
 
-    if let Some(reg) = regex_part {
-        text = apply_legado_regex(&text, reg);
+fn try_eval_field_json_with_ctx(
+    rule: &str,
+    value: &Value,
+    base_url: &str,
+    ctx: &mut HashMap<String, String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(result) = try_put_get_json(rule, value, base_url, ctx) {
+        return Ok(Some(result));
     }
 
-    if text.is_empty() {
-        None
+    static STAGES: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)\{\{.*?\}\}|<js>(.*?)</js>|@js:(.*)").unwrap()
+    });
+    let mut result = None;
+    let mut start = 0;
+    for captures in STAGES.captures_iter(rule) {
+        let Some(script) = captures.get(1).or_else(|| captures.get(2)) else {
+            continue;
+        };
+        let marker = captures.get(0).expect("a captured script has a full match");
+        let prefix = rule[start..marker.start()].trim();
+        if !prefix.is_empty() {
+            result = Some(eval_json_declarative(prefix, value, base_url, ctx, result.as_deref()));
+        }
+        let input = result.unwrap_or_else(|| value.to_string());
+        result = Some(eval_json_rule_js(script.as_str().trim(), &input, base_url, value, ctx)?);
+        start = marker.end();
+    }
+    let suffix = rule[start..].trim();
+    if !suffix.is_empty() {
+        result = Some(eval_json_declarative(suffix, value, base_url, ctx, result.as_deref()));
+    }
+    Ok(result.filter(|text| !text.is_empty()))
+}
+
+fn eval_json_declarative(
+    rule: &str,
+    value: &Value,
+    base_url: &str,
+    ctx: &mut HashMap<String, String>,
+    prior: Option<&str>,
+) -> String {
+    let rendered = interpolate_json_templates(rule, value, base_url, ctx, prior);
+    let (pure, regex) = split_legado_regex(&rendered);
+    let pure = pure.trim();
+    let text = if pure.is_empty() {
+        prior.unwrap_or_default().to_string()
+    } else if pure.starts_with('$') && (rule.starts_with('$') || !rule.contains("{{")) {
+        pick_json_field(value, Some(pure)).unwrap_or_default()
+    } else if rule.contains("{{") {
+        pure.to_string()
+    } else if pure.contains(['/', '?', '&', '=', ',']) {
+        pure.to_string()
     } else {
-        Some(text)
-    }
+        pick_json_field(value, Some(pure)).unwrap_or_default()
+    };
+    regex.map_or_else(|| text.clone(), |regex| apply_legado_regex(&text, regex))
 }
 
 fn try_put_get_html(

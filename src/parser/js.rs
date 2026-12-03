@@ -1,3 +1,4 @@
+use crate::model::book_source::BookSource;
 use crate::util::hash::md5_hex;
 use crate::util::text::{apply_regex_replace, strip_whitespace};
 use aes::Aes128;
@@ -7,19 +8,25 @@ use chrono::{Local, TimeZone};
 use once_cell::sync::Lazy;
 use reqwest::blocking::Client;
 use reqwest::Method;
+use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
 use rquickjs::{Context, Object, Runtime, Value};
 use serde_json::Value as JsonValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-static JS_KV: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+type RuleVariables = Rc<RefCell<HashMap<String, String>>>;
+type SourceScriptValues = HashMap<(String, String), String>;
+static JS_KV: Lazy<Mutex<SourceScriptValues>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
+        .timeout(Duration::from_secs(10))
         .cookie_store(true)
         .gzip(true)
         .brotli(true)
@@ -27,17 +34,10 @@ static JS_HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
         .build()
         .expect("failed to build JS HTTP client")
 });
-static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| {
-    let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get("__device_id") {
-        return existing.clone();
-    }
-    let generated = Uuid::new_v4().to_string();
-    map.insert("__device_id".to_string(), generated.clone());
-    generated
-});
+static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| Uuid::new_v4().to_string());
 type Aes128CbcDecryptor = cbc::Decryptor<Aes128>;
 thread_local! {
+    static ACTIVE_SOURCE_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_JS_LIB: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -45,6 +45,15 @@ pub fn with_js_lib<T>(js_lib: Option<&str>, f: impl FnOnce() -> T) -> T {
     ACTIVE_JS_LIB.with(|cell| {
         let previous = cell.replace(js_lib.map(|value| value.to_string()));
         let result = f();
+        cell.replace(previous);
+        result
+    })
+}
+
+pub fn with_book_source<T>(source: &BookSource, f: impl FnOnce() -> T) -> T {
+    ACTIVE_SOURCE_KEY.with(|cell| {
+        let previous = cell.replace(Some(source.book_source_url.clone()));
+        let result = with_js_lib(source.js_lib.as_deref(), f);
         cell.replace(previous);
         result
     })
@@ -70,6 +79,22 @@ pub fn eval_js_with_bindings(
     )
 }
 
+pub fn eval_json_rule_js(
+    script: &str,
+    input: &str,
+    base_url: &str,
+    scope: &JsonValue,
+    variables: &mut HashMap<String, String>,
+) -> anyhow::Result<String> {
+    let values = Rc::new(RefCell::new(variables.clone()));
+    let result = eval_js_inner_with_source(
+        script, Some(input), Some(base_url), None, None, None, None,
+        Some((scope, Rc::clone(&values))),
+    )?;
+    variables.clone_from(&values.borrow());
+    Ok(result)
+}
+
 pub fn eval_js_url(
     script: &str,
     result: &str,
@@ -86,6 +111,7 @@ pub fn eval_js_url(
         Some(page),
         Some(source_key),
         None,
+        None,
     )
 }
 
@@ -97,7 +123,7 @@ fn eval_js_inner(
     page: Option<i32>,
     bindings: Option<&HashMap<String, JsonValue>>,
 ) -> anyhow::Result<String> {
-    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings)
+    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings, None)
 }
 
 fn eval_js_inner_with_source(
@@ -108,8 +134,12 @@ fn eval_js_inner_with_source(
     page: Option<i32>,
     source_key: Option<&str>,
     bindings: Option<&HashMap<String, JsonValue>>,
+    rule_context: Option<(&JsonValue, RuleVariables)>,
 ) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    rt.set_memory_limit(64 * 1024 * 1024);
     let ctx = Context::full(&rt)?;
     ctx.with(|ctx| {
         let globals = ctx.globals();
@@ -133,10 +163,13 @@ fn eval_js_inner_with_source(
         globals.set("url", base_url_value)?;
 
         // Stubs for Legado compatibility
-        let source_key_val = source_key.unwrap_or("").to_string();
+        let source_key_val = source_key.map(str::to_owned)
+            .or_else(|| ACTIVE_SOURCE_KEY.with(|cell| cell.borrow().clone()))
+            .unwrap_or_default();
         let source_obj = Object::new(ctx.clone())?;
         let sk_clone = source_key_val.clone();
-        source_obj.set("key", source_key_val)?;
+        source_obj.set("key", source_key_val.as_str())?;
+        source_obj.set("bookSourceUrl", source_key_val.as_str())?;
         source_obj.set("getKey", Func::new(move || sk_clone.clone()))?;
         globals.set("source", source_obj)?;
 
@@ -150,18 +183,11 @@ fn eval_js_inner_with_source(
         let cache_obj = Object::new(ctx.clone())?;
         cache_obj.set(
             "get",
-            Func::new(|key: String| -> Option<String> {
-                let map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&key).cloned()
-            }),
+            Func::new(script_value_reader(source_key_val.clone())),
         )?;
         cache_obj.set(
             "put",
-            Func::new(|key: String, val: String| -> bool {
-                let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert(key, val);
-                true
-            }),
+            Func::new(script_value_writer(source_key_val.clone())),
         )?;
         globals.set("cache", cache_obj)?;
 
@@ -257,22 +283,37 @@ fn eval_js_inner_with_source(
             "uuid",
             Func::new(|| -> String { Uuid::new_v4().to_string() }),
         )?;
+        let legacy_rule = rule_context.is_some();
+        if let Some((scope, variables)) = rule_context {
+            let current = scope.clone();
+            java_obj.set(
+                "getString",
+                Func::new(move |path: String| -> String {
+                    let path = path.trim();
+                    if path.starts_with('$') {
+                        super::jsonpath::jsonpath_first_string(&current, path).unwrap_or_default()
+                    } else {
+                        current.get(path).and_then(super::jsonpath::value_to_string).unwrap_or_default()
+                    }
+                }),
+            )?;
+            java_obj.set(
+                "put",
+                Func::new(move |key: String, value: String| -> String {
+                    variables.borrow_mut().insert(key, value.clone());
+                    value
+                }),
+            )?;
+        }
         globals.set("java", java_obj)?;
 
         globals.set(
             "kv_get",
-            Func::new(|key: String| -> Option<String> {
-                let map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&key).cloned()
-            }),
+            Func::new(script_value_reader(source_key_val.clone())),
         )?;
         globals.set(
             "kv_put",
-            Func::new(|key: String, val: String| -> bool {
-                let mut map = JS_KV.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert(key, val);
-                true
-            }),
+            Func::new(script_value_writer(source_key_val.clone())),
         )?;
         globals.set(
             "regex_replace",
@@ -301,10 +342,10 @@ fn eval_js_inner_with_source(
         }
 
         if !shared_js.trim().is_empty() {
-            eval_script(ctx.clone(), &shared_js)?;
+            eval_script(ctx.clone(), &shared_js, !legacy_rule)?;
         }
 
-        let v = eval_script(ctx.clone(), script)?;
+        let v = eval_script(ctx.clone(), script, !legacy_rule)?;
 
         let result = if v.is_null() || v.is_undefined() {
             String::new()
@@ -321,6 +362,17 @@ fn eval_js_inner_with_source(
         };
         Ok(result)
     })
+}
+
+fn script_value_reader(source: String) -> impl Fn(String) -> Option<String> {
+    move |key| JS_KV.lock().unwrap_or_else(|e| e.into_inner()).get(&(source.clone(), key)).cloned()
+}
+
+fn script_value_writer(source: String) -> impl Fn(String, String) -> bool {
+    move |key, value| {
+        JS_KV.lock().unwrap_or_else(|e| e.into_inner()).insert((source.clone(), key), value);
+        true
+    }
 }
 
 fn java_aes_base64_decode_to_string(input: &str, key: &str, algorithm: &str, iv: &str) -> String {
@@ -344,8 +396,11 @@ fn java_aes_base64_decode_to_string(input: &str, key: &str, algorithm: &str, iv:
         .unwrap_or_default()
 }
 
-fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {
-    match ctx.eval(script) {
+fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str, strict: bool) -> anyhow::Result<Value<'js>> {
+    let mut options = EvalOptions::default();
+    // Legacy JSON rules may assign temporary globals inside an isolated context.
+    options.strict = strict;
+    match ctx.eval_with_options(script, options) {
         Ok(v) => Ok(v),
         Err(e) => {
             if let Some(exception) = ctx.catch().into_exception() {

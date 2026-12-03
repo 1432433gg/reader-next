@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::model::rule::{BookInfoRule, ContentRule, ExploreRule, ReviewRule, SearchRule, TocRule};
+use crate::util::text::split_url_options;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -269,6 +270,18 @@ fn migrate_rule_object(obj: &mut Map<String, Value>, target: &str, fields: &[(&s
 }
 
 fn convert_legacy_url_rule(raw: &str) -> String {
+    let first_legacy_option = ["@Header:", "|charset=", "@body"]
+        .into_iter()
+        .filter_map(|marker| find_plain_url_marker(raw, marker))
+        .min();
+    let modern_option = plain_url_segments(raw).find_map(|(start, part)| {
+        let (url, options) = split_url_options(part);
+        options.map(|_| start + url.len())
+    });
+    if modern_option.is_some_and(|index| first_legacy_option.is_none_or(|old| index < old)) {
+        return raw.to_string();
+    }
+
     let mut url = raw.to_string();
     let mut option = Map::new();
 
@@ -281,7 +294,7 @@ fn convert_legacy_url_rule(raw: &str) -> String {
         }
     }
 
-    if let Some(idx) = url.find("|charset=") {
+    if let Some(idx) = find_plain_url_marker(&url, "|charset=") {
         let charset = url[idx + "|charset=".len()..].trim().to_string();
         url.truncate(idx);
         if !charset.is_empty() {
@@ -289,7 +302,7 @@ fn convert_legacy_url_rule(raw: &str) -> String {
         }
     }
 
-    if let Some(idx) = url.find("@body") {
+    if let Some(idx) = find_plain_url_marker(&url, "@body") {
         let body = url[idx + "@body".len()..]
             .trim_start_matches([':', '='])
             .trim()
@@ -299,30 +312,67 @@ fn convert_legacy_url_rule(raw: &str) -> String {
         option.insert("body".to_string(), Value::String(body));
     }
 
-    url = url
-        .replace("searchKey", "{{key}}")
-        .replace("searchPage", "{{page}}");
-    url = convert_legacy_page_braces(&url);
+    let mut converted = String::with_capacity(url.len());
+    let mut previous_end = 0;
+    for (start, plain) in plain_url_segments(&url) {
+        converted.push_str(&url[previous_end..start]);
+        let replaced = plain.replace("searchKey", "{{key}}").replace("searchPage", "{{page}}");
+        converted.push_str(&convert_legacy_page_braces(&replaced));
+        previous_end = start + plain.len();
+    }
 
     if option.is_empty() {
-        url
+        converted
     } else {
-        format!("{},{}", url, Value::Object(option))
+        format!("{converted},{}", Value::Object(option))
     }
 }
 
+/// The legacy markers and substitutions apply to URL text, not to quoted text or scripts.
+fn plain_url_segments(input: &str) -> impl Iterator<Item = (usize, &str)> {
+    static PROTECTED: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?is)\{\{.*?\}\}|<js>.*?</js>|@js:.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"#).unwrap()
+    });
+    PROTECTED
+        .find_iter(input)
+        .map(|span| span.range())
+        .chain(std::iter::once(input.len()..input.len()))
+        .scan(0, move |start, protected| {
+            let plain = (*start, &input[*start..protected.start]);
+            *start = protected.end;
+            Some(plain)
+        })
+}
+
+fn find_plain_url_marker(input: &str, marker: &str) -> Option<usize> {
+    plain_url_segments(input)
+        .find_map(|(start, text)| text.find(marker).map(|index| start + index))
+}
+
 fn extract_legacy_header(input: &str) -> Option<(usize, usize, String)> {
-    let start = input.find("@Header:")?;
+    let start = find_plain_url_marker(input, "@Header:")?;
     let object_start = start + "@Header:".len();
     let rest = input.get(object_start..)?.trim_start();
-    let skipped = input.get(object_start..)?.len() - rest.len();
-    let open = object_start + skipped;
-    if !input.get(open..)?.starts_with('{') {
+    let open = input.len() - rest.len();
+    if !rest.starts_with('{') {
         return None;
     }
-    let mut depth = 0i32;
-    for (offset, ch) in input[open..].char_indices() {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, ch) in rest.char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' => quote = Some(ch),
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
