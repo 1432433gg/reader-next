@@ -188,7 +188,7 @@ onBeforeUnmount(stop)
 .verification-notice p, .verification-panel p { margin: .5rem 0; overflow-wrap: anywhere; }
 button { min-height: 44px; padding: .4rem .8rem; background: transparent; color: inherit; border: 1px solid var(--border-color, #aaa); border-radius: .7rem; cursor: pointer; }
 .primary { width: min(100%, 18rem); color: #fff; background: #9b4c05; border-color: transparent; }
-.verification-panel { box-sizing: border-box; width: min(100%, 29rem); max-height: calc(100dvh - env(safe-area-inset-top)); padding: .75rem .85rem max(.85rem, env(safe-area-inset-bottom)); border: 0; border-radius: 1.1rem; color: var(--text-color, #252524); background: var(--bg-color, #faf8f6); text-align: center; }
+.verification-panel { box-sizing: border-box; inset: 0; margin: auto; width: min(100%, 29rem); max-height: calc(100dvh - env(safe-area-inset-top)); padding: .75rem .85rem max(.85rem, env(safe-area-inset-bottom)); border: 0; border-radius: 1.1rem; color: var(--text-color, #252524); background: var(--bg-color, #faf8f6); text-align: center; }
 .verification-panel::backdrop { background: rgb(0 0 0 / .46); }
 .verification-panel header { display: flex; align-items: center; justify-content: space-between; }
 .verification-panel h2 { flex: 1; margin: 0; padding-left: 2.65rem; font-size: 1.2rem; }
