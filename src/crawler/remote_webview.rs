@@ -10,7 +10,7 @@ use crate::util::{
 };
 use anyhow::{anyhow, ensure};
 use reqwest::{header, Client, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
@@ -20,6 +20,19 @@ pub struct RemoteWebView {
     endpoint: Url,
     client: Client,
     pool: SqlitePool,
+    pub(super) verification: super::webview_verification::VerificationRegistry,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemoteSession {
+    pub session_id: String,
+    pub origin: String,
+}
+
+pub(super) enum RenderOutcome {
+    Ready(FetchResponse),
+    Verification(RemoteSession),
 }
 
 #[derive(Clone, Copy)]
@@ -80,10 +93,26 @@ impl RemoteWebView {
             endpoint,
             client,
             pool,
+            verification: Default::default(),
         })
     }
 
     pub async fn fetch(&self, req: &RequestSpec) -> anyhow::Result<FetchResponse> {
+        match self.begin(req, false).await? {
+            RenderOutcome::Ready(response) => Ok(response),
+            RenderOutcome::Verification(_) => anyhow::bail!("站点要求验证"),
+        }
+    }
+
+    pub fn with_verification_token(mut self, token: &str) -> anyhow::Result<Self> {
+        ensure!(token.len() >= 32, "WEBVIEW_INTERACTIVE_TOKEN must contain at least 32 bytes");
+        let mut secret = header::HeaderValue::from_str(token)?;
+        secret.set_sensitive(true);
+        self.verification.token = Some(secret);
+        Ok(self)
+    }
+
+    pub(super) async fn begin(&self, req: &RequestSpec, interactive: bool) -> anyhow::Result<RenderOutcome> {
         let mut headers = req
             .headers
             .iter()
@@ -107,19 +136,37 @@ impl RemoteWebView {
             js_source: req.web_js.as_deref(),
             wait_ms: req.web_view_delay_time,
         };
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .json(&payload)
+        let mut request = self.client.post(self.endpoint.clone()).json(&payload);
+        let token = self.verification.token.as_ref().filter(|_| interactive);
+        if let Some(token) = token {
+            request = request.header("x-webview-interactive-token", token.clone());
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))?;
+        if token.is_some() && response.status() == StatusCode::ACCEPTED {
+            let pending = response.json::<RemoteSession>().await?;
+            ensure!(
+                http_url(&pending.origin).is_some_and(|url| url.origin().ascii_serialization() == pending.origin),
+                "WebView service returned an invalid verification origin"
+            );
+            return Ok(RenderOutcome::Verification(pending));
+        }
+        Ok(RenderOutcome::Ready(Self::read_document(response, Some(&req.url)).await?))
+    }
+
+    pub(super) async fn read_document(response: reqwest::Response, fallback: Option<&str>) -> anyhow::Result<FetchResponse> {
         ensure!(
             response.status().is_success(),
             "WebView service returned HTTP {}",
             response.status().as_u16()
         );
         let headers = response.headers();
+        ensure!(
+            !headers.get("x-webview-result").is_some_and(|v| v == "verification_required"),
+            "站点要求验证"
+        );
         let final_url = match headers.get("x-webview-final-url") {
             Some(value) => {
                 let decoded = urlencoding::decode(value.to_str()?)?;
@@ -127,7 +174,7 @@ impl RemoteWebView {
                     .ok_or_else(|| anyhow!("WebView service returned an invalid final URL"))?
                     .to_string()
             }
-            None => req.url.clone(),
+            None => fallback.ok_or_else(|| anyhow!("WebView service omitted the final URL"))?.to_string(),
         };
         let status = match headers.get("x-webview-status") {
             Some(value) => StatusCode::from_u16(value.to_str()?.parse()?)?,
@@ -153,6 +200,25 @@ impl RemoteWebView {
             content_type,
             headers: Vec::new(),
         })
+    }
+
+    pub(super) async fn verification_request(
+        &self,
+        id: uuid::Uuid,
+        operation: &'static str,
+        input: Option<&serde_json::Value>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let token = self.verification.token.as_ref().ok_or_else(|| anyhow!("interactive WebView unavailable"))?;
+        let mut endpoint = self.endpoint.clone();
+        let prefix = endpoint.path().trim_end_matches("/render.html");
+        endpoint.set_path(&format!("{prefix}/verification/{id}/{operation}"));
+        let mut request = self.client.post(endpoint)
+            .header("x-webview-interactive-token", token.clone())
+            .timeout(Duration::from_secs(5));
+        if let Some(input) = input {
+            request = request.json(input);
+        }
+        request.send().await.map_err(|error| anyhow!("WebView verification request failed: {}", error.without_url()))
     }
 
     pub async fn remember_request(

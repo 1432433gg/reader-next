@@ -44,11 +44,16 @@ pub async fn run() -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|url| !url.is_empty())
     {
-        let webview = RemoteWebView::new(
+        let mut webview = RemoteWebView::new(
             url,
             Duration::from_secs(cfg.request_timeout_secs),
             pool.clone(),
         )?;
+        if let Ok(token) = std::env::var("WEBVIEW_INTERACTIVE_TOKEN") {
+            if !token.is_empty() {
+                webview = webview.with_verification_token(&token)?;
+            }
+        }
         book_service = book_service.with_remote_webview(webview);
     }
     let book_service = Arc::new(book_service);

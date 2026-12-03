@@ -9,6 +9,7 @@ import {
   saveBookProgress,
   setBookSource as apiSetBookSource,
 } from '../api/bookshelf'
+import type { ChapterVerificationOptions, VerificationRequest } from '../api/verification'
 import {
   getBookmarks,
   saveBookmark,
@@ -220,9 +221,31 @@ export const useReaderStore = defineStore('reader', () => {
   // 每次打开/清空书籍都递增；异步请求只能更新发起时的阅读会话。
   const bookSessionId = ref(0)
   let chapterRequestId = 0
+  const chapterVerification = ref<VerificationRequest | null>(null)
+  let chapterRequest: AbortController | null = null
   let preloadTimer: ReturnType<typeof setTimeout> | null = null
 
+  function closeChapterVerification() {
+    chapterRequest?.abort()
+    chapterRequest = null
+    chapterVerification.value = null
+  }
+
+  function startChapterVerification(isCurrent: () => boolean): ChapterVerificationOptions {
+    closeChapterVerification()
+    const request = new AbortController()
+    chapterRequest = request
+    return {
+      signal: request.signal,
+      update(pending, completedId) {
+        if (!isCurrent() || request.signal.aborted) return
+        if (pending || chapterVerification.value?.id === completedId) chapterVerification.value = pending
+      },
+    }
+  }
+
   function beginBookSession(nextBook: Book | null) {
+    closeChapterVerification()
     bookSessionId.value += 1
     chapterRequestId += 1
     if (preloadTimer !== null) clearTimeout(preloadTimer)
@@ -1060,7 +1083,7 @@ export const useReaderStore = defineStore('reader', () => {
     lastServerProgressKey.value = nextKey
   }
 
-  async function fetchChapterContent(index: number, forceRefresh = false) {
+  async function fetchChapterContent(index: number, forceRefresh = false, verification?: ChapterVerificationOptions) {
     if (!book.value || !chapters.value[index]) return null
     const sessionId = bookSessionId.value
     const currentBook = { ...book.value }
@@ -1093,14 +1116,18 @@ export const useReaderStore = defineStore('reader', () => {
 
     let chapterContent = ''
     try {
-      chapterContent = await getBookContent({
+      const request = {
         bookUrl: currentBook.bookUrl,
         chapterUrl: chapter.url,
         ...(chapter.chapterRequestId && { chapterRequestId: chapter.chapterRequestId }),
         bookSourceUrl: currentBook.origin,
         ...(currentBook.bookRequestId && { bookRequestId: currentBook.bookRequestId }),
         refresh: forceRefresh ? 1 : 0,
-      })
+      }
+      const usesRenderer = !!chapter.chapterRequestId && chapter.chapterRequestId !== 'http'
+      chapterContent = verification && usesRenderer
+        ? await getBookContent(request, verification)
+        : await getBookContent(request)
     } catch (error) {
       if (!isCurrent()) return null
       if (browserCached?.trim()) {
@@ -1131,12 +1158,13 @@ export const useReaderStore = defineStore('reader', () => {
     const sessionId = bookSessionId.value
     const requestId = ++chapterRequestId
     const isCurrent = () => sessionId === bookSessionId.value && requestId === chapterRequestId
+    const verification = startChapterVerification(isCurrent)
 
     loading.value = true
     loadError.value = ''
     failedChapterIndex = index
     try {
-      const chapterContent = await fetchChapterContent(index, forceRefresh)
+      const chapterContent = await fetchChapterContent(index, forceRefresh, verification)
       if (!isCurrent() || chapterContent == null) return
 
       const previousSavedIndex = book.value.durChapterIndex ?? 0
@@ -1165,7 +1193,10 @@ export const useReaderStore = defineStore('reader', () => {
         throw error
       }
     } finally {
-      if (isCurrent()) loading.value = false
+      if (isCurrent()) {
+        closeChapterVerification()
+        loading.value = false
+      }
     }
   }
 
@@ -1280,16 +1311,20 @@ export const useReaderStore = defineStore('reader', () => {
     const requestId = ++chapterRequestId
     const index = currentIndex.value
     const isCurrent = () => sessionId === bookSessionId.value && requestId === chapterRequestId
+    const verification = startChapterVerification(isCurrent)
     loading.value = true
     try {
-      const chapterContent = await fetchChapterContent(index, true)
+      const chapterContent = await fetchChapterContent(index, true, verification)
       if (!isCurrent() || chapterContent == null) return
       setActiveChapterState(index, chapterContent, chapterScrollProgress.value)
       void preloadAroundChapter(index)
     } catch (error) {
       if (isCurrent()) throw error
     } finally {
-      if (isCurrent()) loading.value = false
+      if (isCurrent()) {
+        closeChapterVerification()
+        loading.value = false
+      }
     }
   }
 
@@ -1423,6 +1458,7 @@ export const useReaderStore = defineStore('reader', () => {
 
   return {
     book, bookSessionId, chapters, currentIndex, content, loading, chaptersLoading, loadError, retryLoad,
+    chapterVerification, closeChapterVerification,
     currentChapter, hasNext, hasPrev, readingProgress,
       loadBook, loadChapter, fetchChapterContent, setActiveChapterState, refreshContent, nextChapter, prevChapter, clear,
       chapterScrollProgress, setChapterScrollProgress,

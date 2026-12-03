@@ -4,6 +4,7 @@ use crate::crawler::{
     remote_webview::{LinkRole, RemoteWebView},
     url_analyzer::{analyze_url, webview_link, webview_link_identity},
 };
+use crate::crawler::webview_verification::{ForegroundFetch, SessionAction, SessionReply};
 use crate::error::error::AppError;
 use crate::model::{
     book::Book,
@@ -135,31 +136,41 @@ impl BookService {
         let mut spec = analyze_url(url_rule, "", 1, &source.book_source_url, source)?;
         self.apply_source_cookie(user_ns, source, &mut spec)
             .await;
-        self.fetch_with_rate(source, spec, true).await
+        self.fetch_with_rate(Some(user_ns), source, spec).await
+    }
+
+    pub async fn verification_action(&self, user: &str, action: SessionAction) -> Result<SessionReply, AppError> {
+        let Some(renderer) = &self.remote_webview else { return Ok(SessionReply::Closed) };
+        renderer.verification_action(user, action).await
+            .map_err(|_| AppError::Upstream("书源验证暂时不可用".into()))
     }
 
     async fn fetch_with_rate(
         &self,
+        user_ns: Option<&str>,
         source: &BookSource,
         spec: RequestSpec,
-        reading: bool,
     ) -> Result<FetchResponse, AppError> {
         let renderer = self
             .remote_webview
             .as_ref()
-            .filter(|_| reading && spec.web_view);
+            .filter(|_| user_ns.is_some() && spec.web_view);
         self.wait_for_rate(source).await;
-        let result = if let Some(webview) = renderer {
+        let result = if let (Some(webview), Some(user_ns)) = (renderer, user_ns) {
             webview
-                .fetch(&spec)
+                .fetch_foreground(&spec, user_ns)
                 .await
                 .map_err(|error| AppError::Upstream(error.to_string()))
         } else {
-            fetch(&self.http, spec).await.map_err(AppError::Internal)
+            fetch(&self.http, spec).await.map(ForegroundFetch::Ready).map_err(AppError::Internal)
         };
         self.finish_rate(source).await;
-        let response = result?;
-        let response = if reading {
+        let response = match result? {
+            ForegroundFetch::Ready(response) => response,
+            ForegroundFetch::Pending(pending) => pending.complete(source).await
+                .map_err(|error| AppError::Upstream(error.to_string()))?,
+        };
+        let response = if user_ns.is_some() {
             apply_login_check_js(source, response)
         } else {
             response
@@ -293,10 +304,14 @@ impl BookService {
         self.apply_source_cookie(user_ns, source, &mut spec)
             .await;
 
-        let res = self.fetch_with_rate(source, spec, true).await?;
+        let rendered = spec.web_view && self.remote_webview.is_some();
+        let res = self.fetch_with_rate(Some(user_ns), source, spec).await?;
         tracing::debug!("fetch success, body length: {}", res.body.len());
         let mut books = self.parser.try_search_books(source, &res.body, &res.url)
             .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        if books.is_empty() && rendered && resumed_webview(&res) {
+            return Err(AppError::Upstream("站点验证结束，书源未返回可读取的搜索结果".into()));
+        }
         self.remember_search_links(user_ns, source, &mut books).await?;
         tracing::info!("found {} books", books.len());
         Ok(books)
@@ -317,7 +332,7 @@ impl BookService {
         self.apply_source_cookie(user_ns, source, &mut spec)
             .await;
 
-        let res = self.fetch_with_rate(source, spec, true).await?;
+        let res = self.fetch_with_rate(Some(user_ns), source, spec).await?;
         let mut books = self.parser.explore_books(source, &res.body, &res.url);
         self.remember_search_links(user_ns, source, &mut books).await?;
         Ok(books)
@@ -414,7 +429,7 @@ impl BookService {
 
         let spec = analyze_url(&login_url, "", 1, &source.book_source_url, source)?;
 
-        let res = self.fetch_with_rate(source, spec, false).await?;
+        let res = self.fetch_with_rate(None, source, spec).await?;
         let check_result = if let Some(login_check_js) = source
             .login_check_js
             .as_deref()
@@ -824,6 +839,9 @@ impl BookService {
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
             let content = self.parser.try_content(source, &res.body, &res.url)
                 .map_err(|error| AppError::BadRequest(error.to_string()))?;
+            if content.trim().is_empty() && rendered && resumed_webview(&res) {
+                return Err(AppError::Upstream("站点验证结束，书源未返回可读取的章节".into()));
+            }
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {
@@ -1547,6 +1565,10 @@ impl BookService {
         Ok(())
     }
 
+}
+
+fn resumed_webview(response: &FetchResponse) -> bool {
+    response.headers.iter().any(|(name, value)| name == "x-reader-retained-verification" && value == "completed")
 }
 
 fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> FetchResponse {

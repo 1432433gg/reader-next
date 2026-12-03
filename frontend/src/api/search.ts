@@ -24,6 +24,7 @@ export function searchBookMultiSSE(params: {
 }) {
   const query = new URLSearchParams()
   query.set('key', params.key)
+  query.set('interactive', 'true')
   if (params.bookSourceGroup) query.set('bookSourceGroup', params.bookSourceGroup)
   if (params.bookSourceUrl) query.set('bookSourceUrl', params.bookSourceUrl)
   if (params.concurrentCount) query.set('concurrentCount', String(params.concurrentCount))

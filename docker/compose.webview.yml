@@ -2,12 +2,15 @@ services:
   reader:
     environment:
       REMOTE_WEBVIEW_URL: http://webview:8050
+      WEBVIEW_INTERACTIVE_TOKEN: ${WEBVIEW_INTERACTIVE_TOKEN:-}
     depends_on:
       webview:
         condition: service_healthy
 
   webview:
     image: ${WEBVIEW_IMAGE:-webview-next:local}
+    environment:
+      WEBVIEW_INTERACTIVE_TOKEN: ${WEBVIEW_INTERACTIVE_TOKEN:-}
     restart: unless-stopped
     init: true
     shm_size: 256m

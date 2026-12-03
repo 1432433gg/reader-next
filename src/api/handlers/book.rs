@@ -1,5 +1,6 @@
 use crate::api::auth::AuthContext;
 use crate::api::AppState;
+use crate::crawler::webview_verification::{foreground, SessionAction, SessionReply};
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{
     book::Book,
@@ -15,7 +16,7 @@ use crate::util::text::{normalize_source_url, repair_encoded_url};
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use axum::{
     extract::{Multipart, Query, State},
@@ -205,6 +206,8 @@ pub struct SearchBookMultiSseRequest {
     search_size: Option<i32>,
     #[serde(rename = "concurrentCount")]
     concurrent_count: Option<i32>,
+    #[serde(default)]
+    interactive: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1095,6 +1098,39 @@ pub async fn get_chapter_list(
     Ok(Json(ApiResponse::ok(
         serde_json::to_value(chapters).unwrap_or_default(),
     )))
+}
+
+pub async fn webview_verification_action(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(action): Json<SessionAction>,
+) -> Result<Json<ApiResponse<SessionReply>>, AppError> {
+    let user = state.user_service
+        .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
+        .await
+        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let reply = state.book_service.verification_action(&user, action).await?;
+    Ok(Json(ApiResponse::ok(reply)))
+}
+
+pub async fn get_book_content_interactive(
+    state: State<AppState>,
+    auth: AuthContext,
+    query: Query<BookContentRequest>,
+    body: Bytes,
+) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let output = foreground(tx.clone(), get_book_content(state, auth, query, body)).await;
+        let result = match output {
+            Ok(Json(response)) => response,
+            Err(error) => ApiResponse::err(error.to_string()),
+        };
+        if let Ok(event) = Event::default().event("chapter").json_data(result) {
+            let _ = tx.send(event).await;
+        }
+    });
+    Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
 }
 
 pub async fn get_book_content(
@@ -2291,6 +2327,7 @@ pub async fn search_book_multi_sse(
 
     let (tx, rx) = mpsc::channel::<Event>(16);
     let state_clone = state.clone();
+    let interactive = q.interactive;
 
     tokio::spawn(async move {
         if key.trim().is_empty() {
@@ -2363,6 +2400,9 @@ pub async fn search_book_multi_sse(
         let mut stop_adding = false;
 
         while (idx as usize) < sources.len() || !tasks.is_empty() {
+            if tx.is_closed() {
+                break;
+            }
             // Only add new tasks if we haven't reached search_size yet
             if !stop_adding && tasks.len() < concurrent && (idx as usize) < sources.len() {
                 let source = sources[idx as usize].clone();
@@ -2370,8 +2410,10 @@ pub async fn search_book_multi_sse(
                 let k = key.clone();
                 let cur_idx = idx;
                 let user_ns_value = user_ns.clone();
+                let events = tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    let res = svc.search_book(&user_ns_value, &source, &k, 1).await;
+                    let search = svc.search_book(&user_ns_value, &source, &k, 1);
+                    let res = if interactive { foreground(events, search).await } else { search.await };
                     (cur_idx, source.book_source_name, res)
                 }));
                 idx += 1;
@@ -2395,6 +2437,19 @@ pub async fn search_book_multi_sse(
                     }
                     Ok((cur_idx, _source_name, Err(e))) => {
                         last_idx = cur_idx;
+                        if interactive {
+                            if let AppError::Upstream(message) = &e {
+                                if message.starts_with("站点") || message.starts_with("WebView") {
+                                    let label = if message.starts_with("WebView") {
+                                        "WebView 渲染未完成"
+                                    } else {
+                                        message.as_str()
+                                    };
+                                    let payload = json_err(&format!("{}：{label}", _source_name));
+                                    let _ = tx.send(Event::default().event("source_failure").data(payload)).await;
+                                }
+                            }
+                        }
                         tracing::error!("search_book error from {}: {:?}", _source_name, e);
                     }
                     Err(e) => {
@@ -2411,7 +2466,7 @@ pub async fn search_book_multi_sse(
             .await;
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx).map(Ok)))
+    Ok(Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default()))
 }
 
 pub async fn search_book_source_sse(

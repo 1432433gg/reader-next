@@ -116,7 +116,13 @@
       @touchend="handleTouchEnd"
       @click="handleGlobalClick"
     >
-      <div v-if="store.loading" class="content-loading">
+      <WebViewVerification
+        v-if="store.chapterVerification"
+        :key="store.chapterVerification.id"
+        :request="store.chapterVerification"
+        purpose="阅读"
+      />
+      <div v-else-if="store.loading" class="content-loading">
         <div class="loading-spinner"></div>
       </div>
 
@@ -283,6 +289,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue'
+import WebViewVerification from '../components/WebViewVerification.vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useReaderStore, fontPresets } from '../stores/reader'
 import { useAppStore } from '../stores/app'
@@ -1644,6 +1651,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  store.closeChapterVerification()
     persistReadingProgressKeepalive()
     appStore.stopReadingSession()
     window.removeEventListener('keydown', handleKeydown)
