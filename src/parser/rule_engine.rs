@@ -306,7 +306,8 @@ impl RuleEngine {
                     self.strip_mode_prefix(&content_rule),
                     &content_body,
                     base_url,
-                );
+                )
+                .map_err(|error| error.context("chapter content JavaScript failed"))?;
                 let mut content = if let Some(rendered) = rendered {
                     rendered
                 } else {
@@ -837,23 +838,30 @@ impl RuleEngine {
         };
         let items = jsonpath::jsonpath_query(&v, self.strip_mode_prefix(list_rule));
         let mut out = Vec::with_capacity(items.len());
-        let mut failed_name = false;
+        let mut first_failed_field = None;
         for (row, item) in items.into_iter().enumerate() {
-            let name = match try_eval_field_json_with_ctx(
-                rule.name.as_deref().unwrap_or(""),
-                &item,
-                base_url,
-                &mut HashMap::new(),
-            ) {
-                Ok(name) => name,
-                Err(_) => {
-                    tracing::warn!(source = %source.book_source_name, row = row + 1, field = "name", "JSON search field JavaScript failed");
-                    failed_name = true;
+            let required_field = |rule: Option<&str>, field| {
+                try_eval_field_json_with_ctx(
+                    rule.unwrap_or(""),
+                    &item,
+                    base_url,
+                    &mut HashMap::new(),
+                    true,
+                )
+                .map_err(|_| field)
+            };
+            let required = required_field(rule.name.as_deref(), "name").and_then(|name| {
+                required_field(rule.book_url.as_deref(), "bookUrl").map(|url| (name, url))
+            });
+            let (name, book_url) = match required {
+                Ok(fields) => fields,
+                Err(field) => {
+                    tracing::warn!(source = %source.book_source_name, row = row + 1, field, "JSON search field JavaScript failed");
+                    first_failed_field.get_or_insert(field);
                     continue;
                 }
             };
             let author = eval_field_json(rule.author.as_deref().unwrap_or(""), &item, base_url);
-            let book_url = eval_field_json(rule.book_url.as_deref().unwrap_or(""), &item, base_url);
             let cover_url =
                 eval_field_json(rule.cover_url.as_deref().unwrap_or(""), &item, base_url);
             let intro = eval_field_json(rule.intro.as_deref().unwrap_or(""), &item, base_url);
@@ -881,8 +889,10 @@ impl RuleEngine {
                 book_request_id: None,
             });
         }
-        if out.is_empty() && failed_name {
-            anyhow::bail!("JSON search result name JavaScript failed");
+        if out.is_empty() {
+            if let Some(field) = first_failed_field {
+                anyhow::bail!("JSON search result {field} JavaScript failed");
+            }
         }
         Ok(out)
     }
@@ -1431,7 +1441,8 @@ fn select_json_scope(
         return v.clone();
     }
 
-    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx, None);
+    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx, None, false)
+        .unwrap_or_default();
     let (pure_rule, _) = split_legado_regex(&interpolated);
     let (pure, _) = extract_js(&pure_rule);
     if pure.is_empty() {
@@ -1494,20 +1505,27 @@ fn resolve_url(base: &str, url: &str) -> String {
     }
 }
 
-fn render_json_content_template(rule: &str, body: &str, base_url: &str) -> Option<String> {
+fn render_json_content_template(
+    rule: &str,
+    body: &str,
+    base_url: &str,
+) -> anyhow::Result<Option<String>> {
     let rule = rule.trim();
     // HTML templates are output, unlike selectors that are applied to the resulting page.
     if !rule.starts_with('<') || !rule.contains('{') {
-        return None;
+        return Ok(None);
     }
-    let value: Value = serde_json::from_str(body).ok()?;
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Ok(None);
+    };
     if rule.contains("{{") {
-        return Some(interpolate_json_templates(rule, &value, base_url, &mut HashMap::new(), None));
+        return interpolate_json_templates(rule, &value, base_url, &mut HashMap::new(), None, true)
+            .map(Some);
     }
     if rule.contains("{$") {
-        return jsonpath::jsonpath_first_string(&value, rule);
+        return Ok(jsonpath::jsonpath_first_string(&value, rule));
     }
-    None
+    Ok(None)
 }
 
 fn interpolate_json_templates(
@@ -1516,40 +1534,57 @@ fn interpolate_json_templates(
     base_url: &str,
     ctx: &mut HashMap<String, String>,
     prior: Option<&str>,
-) -> String {
+    require_inline_success: bool,
+) -> anyhow::Result<String> {
     static TEMPLATE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?s)\{\{(@get:\{[^}]*\}|.*?)\}\}").unwrap()
     });
-    TEMPLATE.replace_all(rule, |caps: &regex::Captures| {
-        let expression = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
+    let mut render_expression = |expression: &str| -> anyhow::Result<String> {
         if expression.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
         if let Some(key) = expression.strip_prefix("@get:{").and_then(|s| s.strip_suffix('}')) {
-            return ctx.get(key.trim()).cloned().unwrap_or_default();
+            return Ok(ctx.get(key.trim()).cloned().unwrap_or_default());
         }
         if expression.starts_with('$') {
             let (path, regex) = split_legado_regex(expression);
             let selected = pick_json_field(value, Some(path.trim())).unwrap_or_default();
-            return match regex {
+            return Ok(match regex {
                 Some(regex) => apply_legado_regex(&selected, regex),
                 None => selected,
-            };
+            });
         }
         if expression == "result" {
             if let Some(prior) = prior {
-                return prior.to_owned();
+                return Ok(prior.to_owned());
             }
         }
         if let Some(local) = ctx.get(expression) {
-            return local.clone();
+            return Ok(local.clone());
         }
         if let Some(selected) = pick_json_field(value, Some(expression)) {
-            return selected;
+            return Ok(selected);
         }
         let json = value.to_string();
-        eval_json_rule_js(expression, prior.unwrap_or(&json), base_url, value, ctx).unwrap_or_default()
-    }).into_owned()
+        eval_json_rule_js(expression, prior.unwrap_or(&json), base_url, value, ctx)
+    };
+    let mut rendered = String::with_capacity(rule.len());
+    let mut start = 0;
+    for captures in TEMPLATE.captures_iter(rule) {
+        let marker = captures.get(0).unwrap();
+        let expression = captures[1].trim();
+        rendered.push_str(&rule[start..marker.start()]);
+        let replacement = render_expression(expression);
+        let replacement = if require_inline_success {
+            replacement?
+        } else {
+            replacement.unwrap_or_default()
+        };
+        rendered.push_str(&replacement);
+        start = marker.end();
+    }
+    rendered.push_str(&rule[start..]);
+    Ok(rendered)
 }
 
 fn interpolate_common_templates(
@@ -1833,7 +1868,7 @@ fn eval_field_json_with_ctx(
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
-    match try_eval_field_json_with_ctx(rule, value, base_url, ctx) {
+    match try_eval_field_json_with_ctx(rule, value, base_url, ctx, false) {
         Ok(result) => result,
         Err(_) => {
             tracing::warn!("JSON field JavaScript failed");
@@ -1847,6 +1882,7 @@ fn try_eval_field_json_with_ctx(
     value: &Value,
     base_url: &str,
     ctx: &mut HashMap<String, String>,
+    require_inline_success: bool,
 ) -> anyhow::Result<Option<String>> {
     if let Some(result) = try_put_get_json(rule, value, base_url, ctx) {
         return Ok(Some(result));
@@ -1864,7 +1900,9 @@ fn try_eval_field_json_with_ctx(
         let marker = captures.get(0).expect("a captured script has a full match");
         let prefix = rule[start..marker.start()].trim();
         if !prefix.is_empty() {
-            result = Some(eval_json_declarative(prefix, value, base_url, ctx, result.as_deref()));
+            result = Some(eval_json_declarative(
+                prefix, value, base_url, ctx, result.as_deref(), require_inline_success,
+            )?);
         }
         let input = result.unwrap_or_else(|| value.to_string());
         result = Some(eval_json_rule_js(script.as_str().trim(), &input, base_url, value, ctx)?);
@@ -1872,7 +1910,9 @@ fn try_eval_field_json_with_ctx(
     }
     let suffix = rule[start..].trim();
     if !suffix.is_empty() {
-        result = Some(eval_json_declarative(suffix, value, base_url, ctx, result.as_deref()));
+        result = Some(eval_json_declarative(
+            suffix, value, base_url, ctx, result.as_deref(), require_inline_success,
+        )?);
     }
     Ok(result.filter(|text| !text.is_empty()))
 }
@@ -1883,8 +1923,10 @@ fn eval_json_declarative(
     base_url: &str,
     ctx: &mut HashMap<String, String>,
     prior: Option<&str>,
-) -> String {
-    let rendered = interpolate_json_templates(rule, value, base_url, ctx, prior);
+    require_inline_success: bool,
+) -> anyhow::Result<String> {
+    let rendered =
+        interpolate_json_templates(rule, value, base_url, ctx, prior, require_inline_success)?;
     let (pure, regex) = split_legado_regex(&rendered);
     let pure = pure.trim();
     let text = if pure.is_empty() {
@@ -1898,7 +1940,10 @@ fn eval_json_declarative(
     } else {
         pick_json_field(value, Some(pure)).unwrap_or_default()
     };
-    regex.map_or_else(|| text.clone(), |regex| apply_legado_regex(&text, regex))
+    Ok(match regex {
+        Some(regex) => apply_legado_regex(&text, regex),
+        None => text,
+    })
 }
 
 fn try_put_get_html(

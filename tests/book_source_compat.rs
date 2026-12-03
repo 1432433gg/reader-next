@@ -1027,7 +1027,11 @@ async fn search_field_error_is_not_an_empty_result_or_a_raw_json_title() {
     let response = r#"{"items":[{"title":"Fixture title","url":"/detail","other":"Fixture metadata"}]}"#;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route("/search", get(move || async move { response }));
+    let app = Router::new()
+        .route("/search", get(move || async move { response }))
+        .route("/mixed", get(|| async {
+            r#"{"items":[{"title":"bad-title","url":"/ignored"},{"title":"bad-url","url":"/ignored"},{"title":"Good title","url":"/detail"}]}"#
+        }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let storage_dir = std::env::temp_dir().join(format!("reader-next-field-error-{}", Uuid::new_v4()));
     let service = BookService::new(
@@ -1041,20 +1045,105 @@ async fn search_field_error_is_not_an_empty_result_or_a_raw_json_title() {
         "ruleSearch":{"bookList":"$.items[*]","bookUrl":"$.url","name":"<js>throw new Error('fixture')</js>"}
     })).unwrap();
 
-    let error = service.search_book("default", &source, "Fixture", 1).await.unwrap_err().to_string();
-    assert!(error.contains("JSON search result name JavaScript failed"));
-    assert!(!error.contains("Fixture metadata"));
-    assert!(RuleEngine::new().unwrap().search_books(&source, response, &source.book_source_url).is_empty());
+    for rule in [
+        "<js>throw new Error('fixture')</js>",
+        "{{ (() => { throw new Error('fixture'); })() }}",
+    ] {
+        source.rule_search.as_mut().unwrap().name = Some(rule.into());
+        let error = service.search_book("default", &source, "Fixture", 1).await.unwrap_err().to_string();
+        assert!(error.contains("JSON search result name JavaScript failed"));
+        assert!(!error.contains("Fixture metadata"));
+        assert!(RuleEngine::new().unwrap().search_books(&source, response, &source.book_source_url).is_empty());
+    }
 
-    source.rule_search.as_mut().unwrap().name = Some("<js>''</js>".into());
+    for (rule, expected_name) in [
+        ("<js>''</js>", ""),
+        ("{{ '' }}", ""),
+        ("<js>JSON.parse(result).title</js>", "Fixture title"),
+        ("{{ java.getString('$.title') }}", "Fixture title"),
+    ] {
+        source.rule_search.as_mut().unwrap().name = Some(rule.into());
+        let results = service.search_book("default", &source, "Fixture", 1).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, expected_name);
+        assert_eq!(results[0].book_url, format!("http://{addr}/detail"));
+        assert_eq!(results[0].author, "");
+        assert_eq!(results[0].intro, None);
+    }
+
+    source.rule_search.as_mut().unwrap().name = Some("$.title".into());
+    for rule in [
+        "<js>throw new Error('fixture')</js>",
+        "{{ (() => { throw new Error('fixture'); })() }}",
+    ] {
+        source.rule_search.as_mut().unwrap().book_url = Some(rule.into());
+        let error = service.search_book("default", &source, "Fixture", 1).await.unwrap_err().to_string();
+        assert!(error.contains("JSON search result bookUrl JavaScript failed"));
+    }
+    for rule in ["<js>''</js>", "{{ '' }}"] {
+        source.rule_search.as_mut().unwrap().book_url = Some(rule.into());
+        let results = service.search_book("default", &source, "Fixture", 1).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "Fixture title");
+        assert_eq!(results[0].book_url, "");
+    }
+
+    source.search_url = Some("/mixed".into());
+    let search_rule = source.rule_search.as_mut().unwrap();
+    search_rule.name = Some("{{ (() => { const title = java.getString('$.title'); if (title === 'bad-title') throw new Error('fixture'); return title; })() }}".into());
+    search_rule.book_url = Some("<js>if (java.getString('$.title') === 'bad-url') throw new Error('fixture'); java.getString('$.url')</js>".into());
     let results = service.search_book("default", &source, "Fixture", 1).await.unwrap();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].name, "");
+    assert_eq!(results[0].name, "Good title");
+    assert_eq!(results[0].book_url, format!("http://{addr}/detail"));
+    server.abort();
+    let _ = tokio::fs::remove_dir_all(&storage_dir).await;
+}
 
-    source.rule_search.as_mut().unwrap().name = Some("<js>JSON.parse(result).title</js>".into());
-    let results = service.search_book("default", &source, "Fixture", 1).await.unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].name, "Fixture title");
+#[tokio::test]
+async fn failed_json_chapter_template_is_reported_and_can_be_retried() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/chapter", get(|State(calls): State<Arc<AtomicUsize>>| async move {
+            let text = match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => "reject",
+                _ => "Known chapter text",
+            };
+            axum::Json(json!({"text": text}))
+        }))
+        .with_state(Arc::clone(&calls));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let storage_dir = std::env::temp_dir().join(format!("reader-next-chapter-error-{}", Uuid::new_v4()));
+    let service = BookService::new(
+        HttpClient::new(5, None).unwrap(), RuleEngine::new().unwrap(),
+        FileCache::new(storage_dir.join("cache")), storage_dir.to_str().unwrap(),
+    );
+    let book_url = format!("http://{addr}/detail");
+    let chapter_url = format!("http://{addr}/chapter");
+    let template = "<p>{{ (() => { const text = java.getString('$.text'); if (text === 'reject') throw new Error('fixture'); return text; })() }}</p>";
+    let mut source = book_source_from_value(json!({
+        "bookSourceName": "JSON chapter diagnostic",
+        "bookSourceUrl": format!("http://{addr}"),
+        "ruleContent": {"content":template},
+    })).unwrap();
+
+    let error = service.get_content("default", &book_url, &source, &chapter_url).await.unwrap_err().to_string();
+    assert!(error.contains("chapter content JavaScript failed"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    for _ in 0..2 {
+        let html = service.get_content("default", &book_url, &source, &chapter_url).await.unwrap();
+        assert_eq!(html, "<p>Known chapter text</p>");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    let parser = RuleEngine::new().unwrap();
+    for (rule, expected) in [("<p>{{ '' }}</p>", "<p></p>"), ("<p>{{ $.text }}</p>", "<p>Known chapter text</p>")] {
+        source.rule_content.as_mut().unwrap().content = Some(rule.into());
+        let actual = parser.try_content(&source, r#"{"text":"Known chapter text"}"#, &chapter_url).unwrap();
+        assert_eq!(actual, expected);
+    }
     server.abort();
     let _ = tokio::fs::remove_dir_all(&storage_dir).await;
 }
