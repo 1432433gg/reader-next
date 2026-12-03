@@ -876,3 +876,112 @@ async fn imported_modern_request_rules_and_scripts_survive_storage_and_export() 
     assert_eq!(exported["ruleToc"]["chapterUrl"], fixture["ruleToc"]["chapterUrl"]);
     assert_eq!(exported["ruleContent"]["content"], fixture["ruleContent"]["content"]);
 }
+
+async fn replay_songhe_rules(source: BookSource) {
+    use reader_next::crawler::fetcher::fetch;
+
+    let engine = RuleEngine::new().unwrap();
+    let search = analyze_url(
+        source.search_url.as_deref().unwrap(), "Fixture", 1, &source.book_source_url, &source,
+    ).unwrap();
+    let search_url = url::Url::parse(&search.url).unwrap();
+    assert!(search_url.query_pairs().any(|(k, v)| k == "keyword" && v == "Fixture"));
+    let books = engine.search_books(&source, &json!({
+        "booklist":[{"bid":"123","title":"Fixture book","author":"Author","intro":"Intro",
+            "categoryInfoV4":"1:科幻:2","updateInfo":"已更新至第一章","totalWords":100}]
+    }).to_string(), &search.url);
+    assert_eq!(books.len(), 1);
+    let book_url = url::Url::parse(&books[0].book_url).unwrap();
+    assert!(book_url.query_pairs().any(|(k, v)| k == "bookid" && v == "1100000123"));
+    let book = engine.book_info(&source, &json!({"data":{"bookInfo":{
+        "resourceID":"1100000123","resourceName":"Fixture book","author":"Author",
+        "tag":"科幻|冒险","summary":"Synthetic summary","userscore":"8.5","subject":"科幻",
+        "isfinish":true,"lastUpdatetime":1700000000,"contentsize":100
+    }}}).to_string(), &books[0].book_url, &books[0].book_url);
+    let intro = book.intro.as_deref().unwrap_or_default();
+    assert!(intro.contains("科幻, 冒险"));
+    assert!(intro.contains("Synthetic summary"));
+    let toc = book.toc_url.as_deref().unwrap();
+    let (chapters, _) = engine.chapter_list(&source, &json!({"rows":[
+        {"serialID":42,"serialName":"First chapter"}
+    ]}).to_string(), toc);
+    assert_eq!(chapters.len(), 1);
+    let mut request = analyze_url(&chapters[0].url, "", 1, toc, &source).unwrap();
+    assert_eq!(request.method, HttpMethod::POST);
+    // Only the transport destination is replaced. Keep the original source and computed headers/body.
+    let app = Router::new().route("/capture", axum::routing::post(|headers: HeaderMap, body: String| async move {
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({
+            "Scene":"chapter", "ContentAnchorBatch":[{"BookID":"1100000123","ChapterSeqNo":[42]}]
+        }));
+        axum::Json(json!({"data":{"Content":[{"Content":"<em>Known chapter text</em>"}]}}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    request.url = format!("http://{}/capture", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = fetch(&HttpClient::new(5, None).unwrap(), request).await.unwrap();
+    server.abort();
+    assert!(response.is_successful);
+    assert_eq!(
+        engine.try_content(&source, &response.body, &response.url).unwrap(),
+        "<p><em>Known chapter text</em></p>"
+    );
+}
+
+#[tokio::test]
+async fn songhe_shaped_rule_chain_and_json_helpers_match_the_request_contract() {
+    let source = book_source_from_value(json!({
+        "bookSourceName":"Songhe-shaped synthetic contract",
+        "bookSourceUrl":"https://fixture.invalid",
+        "searchUrl":"/search?keyword={{key}}&start={{page-1}}",
+        "ruleSearch":{
+            "bookList":"$.booklist[*]",
+            "name":"$.title",
+            "bookUrl":"$.bid\n<js>1100000000+parseInt(result)</js>\n/intro?bookid={{result}}"
+        },
+        "ruleBookInfo":{
+            "init":"$.data.bookInfo","name":"$.resourceName",
+            "intro":"<p>{{(fixtureTag=java.getString('$.tag')).replace(/\\|/g, ', ')}}</p><p>{{$.summary}}</p>",
+            "kind":"{{java.put('time', 'fixture')}}{{@get:{time}}}",
+            "tocUrl":"/all-chapter?bookId={{$.resourceID}}"
+        },
+        "ruleToc":{
+            "chapterList":"$.rows","chapterName":"$.serialName",
+            "chapterUrl":r#"/read,{"method":"POST","body":{"Scene":"chapter","ContentAnchorBatch":[{"BookID":"{{baseUrl.match(/bookId=(\d+)/)[1]}}","ChapterSeqNo":[{{$.serialID}}]}]}}"#
+        },
+        "ruleContent":{"content":"<p>{{$.data.Content[0].Content}}</p>"}
+    })).unwrap();
+    replay_songhe_rules(source).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the externally supplied, unmodified book source collection"]
+async fn replay_user_supplied_songhe_source() {
+    let path = std::env::var("READER_SONGHE_SOURCE_FILE").expect("path to source collection");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let value: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap();
+    let source = value.as_array().expect("source array").iter()
+        .find(|source| source["bookSourceName"].as_str().is_some_and(|name| name.contains("松鹤庭沐")))
+        .expect("松鹤庭沐 source").clone();
+    use reader_next::service::book_source_service::BookSourceService;
+    use reader_next::storage::db::{init_pool, repo::BookSourceRepo};
+
+    let imported = book_source_from_value(source.clone()).unwrap();
+    let pool = init_pool("sqlite::memory:").await.unwrap();
+    let service = BookSourceService::new(BookSourceRepo::new(pool), ".");
+    service.save("songhe-test", imported.clone()).await.unwrap();
+    let reloaded = service.get("songhe-test", &imported.book_source_url).await.unwrap().unwrap();
+    let exported = serde_json::to_value(&reloaded).unwrap();
+    for key in ["searchUrl", "header", "jsLib"] {
+        assert_eq!(exported[key], source[key], "{key}");
+    }
+    for (stage, field) in [
+        ("ruleSearch", "bookUrl"),
+        ("ruleBookInfo", "intro"),
+        ("ruleToc", "chapterUrl"),
+        ("ruleContent", "content"),
+    ] {
+        assert_eq!(exported[stage][field], source[stage][field], "{stage}.{field}");
+    }
+    replay_songhe_rules(reloaded).await;
+}

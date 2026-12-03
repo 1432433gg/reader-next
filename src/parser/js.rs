@@ -8,15 +8,18 @@ use chrono::{Local, TimeZone};
 use once_cell::sync::Lazy;
 use reqwest::blocking::Client;
 use reqwest::Method;
+use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
 use rquickjs::{Context, Object, Runtime, Value};
 use serde_json::Value as JsonValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+type RuleVariables = Rc<RefCell<HashMap<String, String>>>;
 type SourceScriptValues = HashMap<(String, String), String>;
 static JS_KV: Lazy<Mutex<SourceScriptValues>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static JS_LIB_CACHE: Lazy<Mutex<HashMap<String, String>>> =
@@ -76,6 +79,22 @@ pub fn eval_js_with_bindings(
     )
 }
 
+pub fn eval_json_rule_js(
+    script: &str,
+    input: &str,
+    base_url: &str,
+    scope: &JsonValue,
+    variables: &mut HashMap<String, String>,
+) -> anyhow::Result<String> {
+    let values = Rc::new(RefCell::new(variables.clone()));
+    let result = eval_js_inner_with_source(
+        script, Some(input), Some(base_url), None, None, None, None,
+        Some((scope, Rc::clone(&values))),
+    )?;
+    variables.clone_from(&values.borrow());
+    Ok(result)
+}
+
 pub fn eval_js_url(
     script: &str,
     result: &str,
@@ -92,6 +111,7 @@ pub fn eval_js_url(
         Some(page),
         Some(source_key),
         None,
+        None,
     )
 }
 
@@ -103,7 +123,7 @@ fn eval_js_inner(
     page: Option<i32>,
     bindings: Option<&HashMap<String, JsonValue>>,
 ) -> anyhow::Result<String> {
-    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings)
+    eval_js_inner_with_source(script, input, base_url, key, page, None, bindings, None)
 }
 
 fn eval_js_inner_with_source(
@@ -114,6 +134,7 @@ fn eval_js_inner_with_source(
     page: Option<i32>,
     source_key: Option<&str>,
     bindings: Option<&HashMap<String, JsonValue>>,
+    rule_context: Option<(&JsonValue, RuleVariables)>,
 ) -> anyhow::Result<String> {
     let rt = Runtime::new()?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -262,6 +283,28 @@ fn eval_js_inner_with_source(
             "uuid",
             Func::new(|| -> String { Uuid::new_v4().to_string() }),
         )?;
+        let legacy_rule = rule_context.is_some();
+        if let Some((scope, variables)) = rule_context {
+            let current = scope.clone();
+            java_obj.set(
+                "getString",
+                Func::new(move |path: String| -> String {
+                    let path = path.trim();
+                    if path.starts_with('$') {
+                        super::jsonpath::jsonpath_first_string(&current, path).unwrap_or_default()
+                    } else {
+                        current.get(path).and_then(super::jsonpath::value_to_string).unwrap_or_default()
+                    }
+                }),
+            )?;
+            java_obj.set(
+                "put",
+                Func::new(move |key: String, value: String| -> String {
+                    variables.borrow_mut().insert(key, value.clone());
+                    value
+                }),
+            )?;
+        }
         globals.set("java", java_obj)?;
 
         globals.set(
@@ -299,10 +342,10 @@ fn eval_js_inner_with_source(
         }
 
         if !shared_js.trim().is_empty() {
-            eval_script(ctx.clone(), &shared_js)?;
+            eval_script(ctx.clone(), &shared_js, !legacy_rule)?;
         }
 
-        let v = eval_script(ctx.clone(), script)?;
+        let v = eval_script(ctx.clone(), script, !legacy_rule)?;
 
         let result = if v.is_null() || v.is_undefined() {
             String::new()
@@ -353,8 +396,11 @@ fn java_aes_base64_decode_to_string(input: &str, key: &str, algorithm: &str, iv:
         .unwrap_or_default()
 }
 
-fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {
-    match ctx.eval(script) {
+fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str, strict: bool) -> anyhow::Result<Value<'js>> {
+    let mut options = EvalOptions::default();
+    // Legacy JSON rules may assign temporary globals inside an isolated context.
+    options.strict = strict;
+    match ctx.eval_with_options(script, options) {
         Ok(v) => Ok(v),
         Err(e) => {
             if let Some(exception) = ctx.catch().into_exception() {

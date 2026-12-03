@@ -4,7 +4,7 @@ use crate::model::{
 };
 use crate::parser::{
     html,
-    js::{eval_js, eval_js_with_bindings, with_book_source},
+    js::{eval_js, eval_js_with_bindings, eval_json_rule_js, with_book_source},
     jsonpath,
 };
 use crate::util::text::{apply_regex_replace, normalize_source_url, split_url_options};
@@ -1406,7 +1406,7 @@ fn select_json_scope(
         return v.clone();
     }
 
-    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx);
+    let interpolated = interpolate_json_templates(init_rule, v, base_url, ctx, None);
     let (pure_rule, _) = split_legado_regex(&interpolated);
     let (pure, _) = extract_js(&pure_rule);
     if pure.is_empty() {
@@ -1477,7 +1477,7 @@ fn render_json_content_template(rule: &str, body: &str, base_url: &str) -> Optio
     }
     let value: Value = serde_json::from_str(body).ok()?;
     if rule.contains("{{") {
-        return Some(interpolate_json_templates(rule, &value, base_url, &HashMap::new()));
+        return Some(interpolate_json_templates(rule, &value, base_url, &mut HashMap::new(), None));
     }
     if rule.contains("{$") {
         return jsonpath::jsonpath_first_string(&value, rule);
@@ -1487,46 +1487,44 @@ fn render_json_content_template(rule: &str, body: &str, base_url: &str) -> Optio
 
 fn interpolate_json_templates(
     rule: &str,
-    v: &Value,
+    value: &Value,
     base_url: &str,
-    ctx: &HashMap<String, String>,
+    ctx: &mut HashMap<String, String>,
+    prior: Option<&str>,
 ) -> String {
-    let re = regex::Regex::new(r"\{\{(.*?)\}\}").unwrap();
-    re.replace_all(rule, |caps: &regex::Captures| {
-        let expr = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-        if expr.is_empty() {
+    static TEMPLATE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)\{\{(@get:\{[^}]*\}|.*?)\}\}").unwrap()
+    });
+    TEMPLATE.replace_all(rule, |caps: &regex::Captures| {
+        let expression = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
+        if expression.is_empty() {
             return String::new();
         }
-
-        if let Some(key) = expr
-            .strip_prefix("@get:{")
-            .and_then(|s| s.strip_suffix('}'))
-        {
+        if let Some(key) = expression.strip_prefix("@get:{").and_then(|s| s.strip_suffix('}')) {
             return ctx.get(key.trim()).cloned().unwrap_or_default();
         }
-
-        if expr.starts_with('$') {
-            return pick_json_field(v, Some(expr)).unwrap_or_default();
+        if expression.starts_with('$') {
+            let (path, regex) = split_legado_regex(expression);
+            let selected = pick_json_field(value, Some(path.trim())).unwrap_or_default();
+            return match regex {
+                Some(regex) => apply_legado_regex(&selected, regex),
+                None => selected,
+            };
         }
-
-        if let Some(val) = ctx.get(expr) {
-            return val.clone();
+        if expression == "result" {
+            if let Some(prior) = prior {
+                return prior.to_owned();
+            }
         }
-
-        if let Some(val) = pick_json_field(v, Some(expr)) {
-            return val;
+        if let Some(local) = ctx.get(expression) {
+            return local.clone();
         }
-
-        match eval_js(
-            expr,
-            &serde_json::to_string(v).unwrap_or_default(),
-            base_url,
-        ) {
-            Ok(res) => res,
-            Err(_) => String::new(),
+        if let Some(selected) = pick_json_field(value, Some(expression)) {
+            return selected;
         }
-    })
-    .into_owned()
+        let json = value.to_string();
+        eval_json_rule_js(expression, prior.unwrap_or(&json), base_url, value, ctx).unwrap_or_default()
+    }).into_owned()
 }
 
 fn interpolate_common_templates(
@@ -1806,48 +1804,61 @@ fn xpath_eval_strings(node: sxd_xpath::nodeset::Node<'_>, xpath: &str) -> Vec<St
 
 fn eval_field_json_with_ctx(
     rule: &str,
-    v: &Value,
+    value: &Value,
     base_url: &str,
     ctx: &mut HashMap<String, String>,
 ) -> Option<String> {
-    if let Some(res) = try_put_get_json(rule, v, base_url, ctx) {
-        return Some(res);
+    if let Some(result) = try_put_get_json(rule, value, base_url, ctx) {
+        return Some(result);
     }
 
-    let interpolated_rule = interpolate_json_templates(rule, v, base_url, ctx);
-    let (pure_rule, regex_part) = split_legado_regex(&interpolated_rule);
-    let (pure, js) = extract_js(&pure_rule);
-
-    let mut text = if pure.is_empty() {
-        "".to_string()
-    } else if pure.contains("{{") && pure.contains("}}") {
-        pure.to_string()
-    } else if pure.contains('/')
-        || pure.contains('?')
-        || pure.contains('&')
-        || pure.contains('=')
-        || pure.contains(',')
-    {
-        pure.to_string()
-    } else {
-        pick_json_field(v, Some(pure)).unwrap_or_default()
-    };
-
-    if let Some(script) = js {
-        if let Ok(res) = eval_js(script, &text, base_url) {
-            text = res;
+    static STAGES: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?s)\{\{.*?\}\}|<js>(.*?)</js>|@js:(.*)").unwrap()
+    });
+    let mut result = None;
+    let mut start = 0;
+    for captures in STAGES.captures_iter(rule) {
+        let Some(script) = captures.get(1).or_else(|| captures.get(2)) else {
+            continue;
+        };
+        let marker = captures.get(0)?;
+        let prefix = rule[start..marker.start()].trim();
+        if !prefix.is_empty() {
+            result = Some(eval_json_declarative(prefix, value, base_url, ctx, result.as_deref()));
         }
+        let input = result.unwrap_or_else(|| value.to_string());
+        result = Some(eval_json_rule_js(script.as_str().trim(), &input, base_url, value, ctx).unwrap_or(input));
+        start = marker.end();
     }
-
-    if let Some(reg) = regex_part {
-        text = apply_legado_regex(&text, reg);
+    let suffix = rule[start..].trim();
+    if !suffix.is_empty() {
+        result = Some(eval_json_declarative(suffix, value, base_url, ctx, result.as_deref()));
     }
+    result.filter(|text| !text.is_empty())
+}
 
-    if text.is_empty() {
-        None
+fn eval_json_declarative(
+    rule: &str,
+    value: &Value,
+    base_url: &str,
+    ctx: &mut HashMap<String, String>,
+    prior: Option<&str>,
+) -> String {
+    let rendered = interpolate_json_templates(rule, value, base_url, ctx, prior);
+    let (pure, regex) = split_legado_regex(&rendered);
+    let pure = pure.trim();
+    let text = if pure.is_empty() {
+        prior.unwrap_or_default().to_string()
+    } else if pure.starts_with('$') && (rule.starts_with('$') || !rule.contains("{{")) {
+        pick_json_field(value, Some(pure)).unwrap_or_default()
+    } else if rule.contains("{{") {
+        pure.to_string()
+    } else if pure.contains(['/', '?', '&', '=', ',']) {
+        pure.to_string()
     } else {
-        Some(text)
-    }
+        pick_json_field(value, Some(pure)).unwrap_or_default()
+    };
+    regex.map_or_else(|| text.clone(), |regex| apply_legado_regex(&text, regex))
 }
 
 fn try_put_get_html(
