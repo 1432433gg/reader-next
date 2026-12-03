@@ -1,7 +1,24 @@
 use crate::error::error::AppError;
 use crate::model::book_source::BookSource;
 use crate::util::time::now_ts;
-use sqlx::{Row, SqlitePool};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqliteConnection, SqlitePool};
+
+const VERIFICATION_REVISION_PREFIX: &str = "webview-verification-revision:";
+
+fn verification_revision_key(source_url: &str) -> String {
+    format!("{VERIFICATION_REVISION_PREFIX}{}", hex::encode(Sha256::digest(source_url.as_bytes())))
+}
+
+async fn update_verification_revision(connection: &mut SqliteConnection, user: &str, source_url: &str) -> Result<(), AppError> {
+    let generation = format!("\"{}\"", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO json_documents (namespace, name, json, updated_at) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(namespace, name) DO UPDATE SET json=excluded.json, updated_at=excluded.updated_at",
+    ).bind(user).bind(verification_revision_key(source_url)).bind(generation).bind(now_ts())
+        .execute(connection).await?;
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct BookSourceRepo {
@@ -19,6 +36,7 @@ impl BookSourceRepo {
         source: &BookSource,
         json: &str,
     ) -> Result<(), AppError> {
+        let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO book_sources (user_ns, book_source_url, book_source_name, json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT(user_ns, book_source_url) DO UPDATE SET book_source_name=excluded.book_source_name, json=excluded.json, updated_at=excluded.updated_at"
@@ -28,25 +46,39 @@ impl BookSourceRepo {
         .bind(&source.book_source_name)
         .bind(json)
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
+        update_verification_revision(&mut transaction, user_ns, &source.book_source_url).await?;
+        transaction.commit().await?;
         Ok(())
     }
 
     pub async fn delete(&self, user_ns: &str, book_source_url: &str) -> Result<(), AppError> {
+        let mut transaction = self.pool.begin().await?;
         sqlx::query("DELETE FROM book_sources WHERE user_ns=?1 AND book_source_url=?2")
             .bind(user_ns)
             .bind(book_source_url)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name=?2")
+            .bind(user_ns).bind(verification_revision_key(book_source_url))
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
     pub async fn delete_all(&self, user_ns: &str) -> Result<(), AppError> {
+        let mut transaction = self.pool.begin().await?;
         sqlx::query("DELETE FROM book_sources WHERE user_ns=?1")
             .bind(user_ns)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name LIKE ?2")
+            .bind(user_ns).bind(format!("{VERIFICATION_REVISION_PREFIX}%"))
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -62,6 +94,17 @@ impl BookSourceRepo {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|r| r.get::<String, _>("json")))
+    }
+
+    pub async fn verification_source(
+        &self, user: &str, source_url: &str,
+    ) -> Result<Option<(String, String)>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT s.json, COALESCE(d.json, '') FROM book_sources s \
+             LEFT JOIN json_documents d ON d.namespace=s.user_ns AND d.name=?3 \
+             WHERE s.user_ns=?1 AND s.book_source_url=?2",
+        ).bind(user).bind(source_url).bind(verification_revision_key(source_url))
+         .fetch_optional(&self.pool).await?)
     }
 
     pub async fn list(&self, user_ns: &str) -> Result<Vec<String>, AppError> {
@@ -82,6 +125,7 @@ impl BookSourceRepo {
             .fetch_all(&self.pool)
             .await?;
         let count = rows.len() as i64;
+        let mut transaction = self.pool.begin().await?;
         for row in rows {
             let url: String = row.get("book_source_url");
             let name: String = row.get("book_source_name");
@@ -96,9 +140,11 @@ impl BookSourceRepo {
             .bind(&name)
             .bind(&json)
             .bind(updated_at)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+            update_verification_revision(&mut transaction, to_ns, &url).await?;
         }
+        transaction.commit().await?;
         Ok(count)
     }
 }

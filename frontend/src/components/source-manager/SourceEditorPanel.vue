@@ -85,7 +85,7 @@
       ></textarea>
     </div>
 
-    <div v-else class="login-pane">
+    <div v-else-if="activeTab === 'login'" class="login-pane">
       <div class="login-card">
         <h4>书源登录调试</h4>
         <p v-if="canLogin">当前 JSON 包含 `bookSourceUrl` 和 `loginUrl`，可以打开代理登录预览。</p>
@@ -95,6 +95,15 @@
         </button>
       </div>
     </div>
+    <div v-else class="login-pane">
+      <SourceVerificationPanel
+        v-if="expanded && source"
+        :key="source.bookSourceUrl"
+        :source-url="source.bookSourceUrl"
+        :can-start="canVerify ?? false"
+      />
+      <p v-else-if="expanded">请选择一个已保存的书源。</p>
+    </div>
     </div>
   </section>
 </template>
@@ -103,8 +112,9 @@
 import { computed } from 'vue'
 import type { BookSource } from '../../types'
 import { getBookSourceOverview } from '../../utils/sourceSelection'
+import SourceVerificationPanel from './SourceVerificationPanel.vue'
 
-type TabKey = 'overview' | 'json' | 'login'
+type TabKey = 'overview' | 'json' | 'login' | 'verification'
 
 const props = defineProps<{
   activeTab?: TabKey
@@ -112,6 +122,7 @@ const props = defineProps<{
   source: BookSource | null
   editorText: string
   canLogin: boolean
+  canVerify?: boolean
   loginLoading: boolean
 }>()
 
@@ -131,6 +142,7 @@ const tabs: { key: TabKey; label: string }[] = [
   { key: 'overview', label: '概览' },
   { key: 'json', label: 'JSON' },
   { key: 'login', label: '登录调试' },
+  { key: 'verification', label: '验证调试' },
 ]
 
 const overview = computed(() => getBookSourceOverview(props.source))

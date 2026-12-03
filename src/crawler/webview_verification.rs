@@ -1,6 +1,6 @@
 use super::{
     fetcher::{FetchResponse, RequestSpec},
-    remote_webview::{RemoteWebView, RenderOutcome},
+    remote_webview::{RemoteWebView, RenderOutcome, SourceScope},
 };
 use crate::model::book_source::BookSource;
 use anyhow::{anyhow, bail, ensure};
@@ -9,8 +9,7 @@ use reqwest::{header::HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
-    future::Future,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,20 +17,6 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 const LIFETIME: Duration = Duration::from_secs(180);
-
-tokio::task_local! {
-    static FOREGROUND: Foreground;
-}
-
-#[derive(Clone)]
-struct Foreground {
-    operation: Uuid,
-    events: mpsc::Sender<Event>,
-}
-
-pub async fn foreground<T>(events: mpsc::Sender<Event>, task: impl Future<Output = T>) -> T {
-    FOREGROUND.scope(Foreground { operation: Uuid::new_v4(), events }, task).await
-}
 
 #[derive(Clone)]
 struct ActiveSession {
@@ -45,6 +30,7 @@ struct ActiveSession {
 pub(super) struct VerificationRegistry {
     pub token: Option<HeaderValue>,
     sessions: Arc<Mutex<HashMap<Uuid, ActiveSession>>>,
+    running: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -96,38 +82,70 @@ impl Drop for PendingGuard {
     }
 }
 
-pub(crate) enum ForegroundFetch {
-    Ready(FetchResponse),
-    Pending(PendingRender),
+pub(crate) struct WorkspaceRun {
+    running: Arc<Mutex<HashSet<String>>>,
+    user: String,
 }
 
-pub(crate) struct PendingRender {
+impl Drop for WorkspaceRun {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.user);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceOutcome {
+    Passed,
+    Unnecessary,
+}
+
+struct PendingRender {
     guard: PendingGuard,
     origin: String,
-    foreground: Foreground,
+    operation: Uuid,
+    events: mpsc::Sender<Event>,
     cancelled: watch::Receiver<bool>,
 }
 
 impl RemoteWebView {
-    pub(crate) async fn fetch_foreground(&self, request: &RequestSpec, user: &str) -> anyhow::Result<ForegroundFetch> {
-        let scope = FOREGROUND.try_with(Clone::clone).ok();
-        let interactive = scope.as_ref().is_some_and(|scope| !scope.events.is_closed());
-        match self.begin(request, interactive).await? {
-            RenderOutcome::Ready(document) => Ok(ForegroundFetch::Ready(document)),
+    pub(crate) fn reserve_workspace(&self, user: &str) -> anyhow::Result<WorkspaceRun> {
+        ensure!(self.verification.token.is_some(), "WebView 服务未启用工作区验证");
+        let running = self.verification.running.clone();
+        ensure!(running.lock().unwrap().insert(user.to_owned()), "已有书源验证正在进行");
+        Ok(WorkspaceRun { running, user: user.to_owned() })
+    }
+
+    pub(crate) async fn verify_workspace(
+        &self,
+        request: &RequestSpec,
+        user: &str,
+        source: &BookSource,
+        events: mpsc::Sender<Event>,
+        validate: impl FnOnce(&FetchResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WorkspaceOutcome> {
+        ensure!(!events.is_closed(), "已取消书源验证");
+        let scope = self.saved_scope(user, source).await?.ok_or_else(|| anyhow!("书源已修改，请保存后重新验证"))?;
+        match self.begin_workspace(request, &scope).await? {
+            RenderOutcome::Ready(document) => {
+                validate(&document)?;
+                Ok(WorkspaceOutcome::Unnecessary)
+            }
             RenderOutcome::Verification(session) => {
-                let foreground = scope.ok_or_else(|| anyhow!("站点要求验证"))?;
                 let id = Uuid::new_v4();
+                let operation = Uuid::new_v4();
                 let remote = Uuid::parse_str(&session.session_id)
                     .map_err(|_| anyhow!("WebView returned an invalid verification handle"))?;
                 let (cancel, cancelled) = watch::channel(false);
                 self.verification.sessions.lock().unwrap().insert(id, ActiveSession {
                     user: user.to_owned(),
-                    operation: foreground.operation,
+                    operation,
                     remote,
                     cancelled: cancel,
                 });
                 let guard = PendingGuard { id, remote, renderer: self.clone() };
-                Ok(ForegroundFetch::Pending(PendingRender { guard, origin: session.origin, foreground, cancelled }))
+                PendingRender { guard, origin: session.origin, operation, events, cancelled }
+                    .complete(user, source, scope, validate).await
             }
         }
     }
@@ -167,12 +185,17 @@ impl RemoteWebView {
 }
 
 impl PendingRender {
-    pub(crate) async fn complete(mut self, source: &BookSource) -> anyhow::Result<FetchResponse> {
+    async fn complete(
+        mut self,
+        user: &str,
+        source: &BookSource,
+        scope: SourceScope,
+        validate: impl FnOnce(&FetchResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WorkspaceOutcome> {
         let id = self.guard.id;
-        let identity = self.foreground.operation;
-        let events = self.foreground.events.clone();
+        let events = &self.events;
         let request = Event::default().event("verification").data(json!({
-            "id": id.to_string(), "operation": identity.to_string(),
+            "id": id.to_string(), "operation": self.operation.to_string(),
             "origin": self.origin, "source": source.book_source_name,
         }).to_string());
         events.send(request).await.map_err(|_| anyhow!("已取消书源验证"))?;
@@ -187,20 +210,19 @@ impl PendingRender {
                 }
             }
         };
-        let result = tokio::select! {
+        let document = tokio::select! {
             biased;
             _ = events.closed() => Err(anyhow!("已取消书源验证")),
             _ = self.cancelled.changed() => Err(anyhow!("已取消书源验证")),
             settled = tokio::time::timeout(LIFETIME, wait) => {
                 settled.unwrap_or_else(|_| Err(anyhow!("书源验证已过期")))
             }
-        };
-        let _ = events.send(Event::default().event("verification_end").data(json!({
-            "id": id.to_string(), "ok": result.is_ok()
-        }).to_string())).await;
-        result.map(|mut response| {
-            response.headers.push(("x-reader-retained-verification".into(), "completed".into()));
-            response
-        })
+        }?;
+        validate(&document)?;
+        ensure!(self.guard.renderer.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
+        ensure!(!events.is_closed() && !*self.cancelled.borrow(), "已取消书源验证");
+        let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
+        ensure!(response.status().is_success(), "无法保留已验证的站点会话");
+        Ok(WorkspaceOutcome::Passed)
     }
 }

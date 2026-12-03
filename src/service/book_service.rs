@@ -4,7 +4,8 @@ use crate::crawler::{
     remote_webview::{LinkRole, RemoteWebView},
     url_analyzer::{analyze_url, webview_link, webview_link_identity},
 };
-use crate::crawler::webview_verification::{ForegroundFetch, SessionAction, SessionReply};
+use crate::crawler::webview_verification::{SessionAction, SessionReply, WorkspaceOutcome};
+use axum::response::sse::Event;
 use crate::error::error::AppError;
 use crate::model::{
     book::Book,
@@ -145,6 +146,59 @@ impl BookService {
             .map_err(|_| AppError::Upstream("书源验证暂时不可用".into()))
     }
 
+    pub async fn verification_active(&self, user: &str, source: &BookSource) -> Result<bool, AppError> {
+        let Some(renderer) = &self.remote_webview else { return Ok(false) };
+        renderer.verified_source_active(user, source).await
+            .map_err(|_| AppError::Upstream("书源验证暂时不可用".into()))
+    }
+
+    pub(crate) async fn verify_source_in_workspace(
+        &self,
+        user: &str,
+        source: &BookSource,
+        keyword: &str,
+        chapter: Option<usize>,
+        events: tokio::sync::mpsc::Sender<Event>,
+    ) -> Result<WorkspaceOutcome, AppError> {
+        let renderer = self.remote_webview.as_ref()
+            .ok_or_else(|| AppError::BadRequest("未配置 WebView 服务".into()))?;
+        let _run = renderer.reserve_workspace(user).map_err(|e| AppError::BadRequest(e.to_string()))?;
+        let (rule, key) = if let Some(index) = chapter {
+            if index == 0 { return Err(AppError::BadRequest("章节序号从 1 开始".into())); }
+            let results = self.search_book(user, source, keyword, 1).await?;
+            let book = results.into_iter().find(|book| !book.book_url.trim().is_empty())
+                .ok_or_else(|| AppError::BadRequest("请使用能在当前书源搜到书籍的关键词".into()))?;
+            let (toc_url, toc_id) = self.resolve_toc_url(user, source, &book.book_url, book.book_request_id.as_deref()).await?;
+            let catalog = self.get_chapter_list_for_request(user, source, Some(&book.book_url), &toc_url, toc_id.as_deref(), false).await?;
+            let chapter = catalog.get(index - 1)
+                .ok_or_else(|| AppError::BadRequest("目录中没有该序号的章节".into()))?;
+            (self.link_for_request(user, source, LinkRole::Chapter, &chapter.url, chapter.chapter_request_id.as_deref()).await?, "")
+        } else {
+            let rule = source.search_url.clone()
+                .ok_or_else(|| AppError::BadRequest("当前书源没有搜索规则".into()))?;
+            (rule, keyword)
+        };
+        let mut request = analyze_url(&rule, key, 1, &source.book_source_url, source)?;
+        if !request.web_view {
+            return Err(AppError::BadRequest("所选请求未启用 WebView，请选择该书源使用 WebView 的搜索或章节".into()));
+        }
+        self.apply_source_cookie(user, source, &mut request).await;
+        renderer.verify_workspace(&request, user, source, events, |page| {
+            anyhow::ensure!(page.is_successful, "站点返回 HTTP {}", page.status);
+            let usable = if chapter.is_some() {
+                let parsed = self.parser.try_content(source, &page.body, &page.url)?;
+                let contents = scraper::Html::parse_fragment(&parsed);
+                contents.root_element().text().any(|text| !text.trim().is_empty()) ||
+                    scraper::Selector::parse("img[src]").ok().is_some_and(|selector| contents.select(&selector).next().is_some())
+            } else {
+                self.parser.try_search_books(source, &page.body, &page.url)?
+                    .iter().any(|book| !book.name.trim().is_empty() && !book.book_url.trim().is_empty())
+            };
+            anyhow::ensure!(usable, "站点未返回可读取的结果，请检查书源规则和测试关键词");
+            Ok(())
+        }).await.map_err(|error| AppError::Upstream(error.to_string()))
+    }
+
     async fn fetch_with_rate(
         &self,
         user_ns: Option<&str>,
@@ -158,18 +212,14 @@ impl BookService {
         self.wait_for_rate(source).await;
         let result = if let (Some(webview), Some(user_ns)) = (renderer, user_ns) {
             webview
-                .fetch_foreground(&spec, user_ns)
+                .fetch_for_source(&spec, user_ns, source)
                 .await
                 .map_err(|error| AppError::Upstream(error.to_string()))
         } else {
-            fetch(&self.http, spec).await.map(ForegroundFetch::Ready).map_err(AppError::Internal)
+            fetch(&self.http, spec).await.map_err(AppError::Internal)
         };
         self.finish_rate(source).await;
-        let response = match result? {
-            ForegroundFetch::Ready(response) => response,
-            ForegroundFetch::Pending(pending) => pending.complete(source).await
-                .map_err(|error| AppError::Upstream(error.to_string()))?,
-        };
+        let response = result?;
         let response = if user_ns.is_some() {
             apply_login_check_js(source, response)
         } else {
@@ -304,14 +354,10 @@ impl BookService {
         self.apply_source_cookie(user_ns, source, &mut spec)
             .await;
 
-        let rendered = spec.web_view && self.remote_webview.is_some();
         let res = self.fetch_with_rate(Some(user_ns), source, spec).await?;
         tracing::debug!("fetch success, body length: {}", res.body.len());
         let mut books = self.parser.try_search_books(source, &res.body, &res.url)
             .map_err(|error| AppError::BadRequest(error.to_string()))?;
-        if books.is_empty() && rendered && resumed_webview(&res) {
-            return Err(AppError::Upstream("站点验证结束，书源未返回可读取的搜索结果".into()));
-        }
         self.remember_search_links(user_ns, source, &mut books).await?;
         tracing::info!("found {} books", books.len());
         Ok(books)
@@ -839,9 +885,6 @@ impl BookService {
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
             let content = self.parser.try_content(source, &res.body, &res.url)
                 .map_err(|error| AppError::BadRequest(error.to_string()))?;
-            if content.trim().is_empty() && rendered && resumed_webview(&res) {
-                return Err(AppError::Upstream("站点验证结束，书源未返回可读取的章节".into()));
-            }
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {
@@ -1565,10 +1608,6 @@ impl BookService {
         Ok(())
     }
 
-}
-
-fn resumed_webview(response: &FetchResponse) -> bool {
-    response.headers.iter().any(|(name, value)| name == "x-reader-retained-verification" && value == "completed")
 }
 
 fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> FetchResponse {

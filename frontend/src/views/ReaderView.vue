@@ -116,18 +116,13 @@
       @touchend="handleTouchEnd"
       @click="handleGlobalClick"
     >
-      <WebViewVerification
-        v-if="store.chapterVerification"
-        :key="store.chapterVerification.id"
-        :request="store.chapterVerification"
-        purpose="阅读"
-      />
-      <div v-else-if="store.loading" class="content-loading">
+      <div v-if="store.loading" class="content-loading">
         <div class="loading-spinner"></div>
       </div>
 
       <div v-else-if="store.loadError" class="reader-load-error" role="alert">
         <p>{{ store.loadError }}</p>
+        <p v-if="store.loadError.includes('站点要求验证')">请在该书源工作区打开「验证调试」。</p>
         <button class="reader-retry" @click.stop="store.retryLoad()">重新加载</button>
         <button @click.stop="router.push('/')">返回书架</button>
       </div>
@@ -289,7 +284,6 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue'
-import WebViewVerification from '../components/WebViewVerification.vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useReaderStore, fontPresets } from '../stores/reader'
 import { useAppStore } from '../stores/app'
@@ -1651,7 +1645,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  store.closeChapterVerification()
     persistReadingProgressKeepalive()
     appStore.stopReadingSession()
     window.removeEventListener('keydown', handleKeydown)

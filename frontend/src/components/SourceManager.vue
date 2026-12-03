@@ -77,6 +77,7 @@
               :source="editingSource"
               :editor-text="editorText"
               :can-login="canLoginSource"
+              :can-verify="canVerifySource"
               :login-loading="sourceLoginLoading"
               @update:editor-text="editorText = $event"
               @format="formatEditor"
@@ -225,7 +226,7 @@ const remoteName = ref('')
 const account = computed(() => appStore.isLoggedIn ? appStore.userInfo?.username || null : null)
 const subscriptionState = useSourceSubscriptions(account, subscriptionPanelVisible)
 const subscriptions = subscriptionState.items
-const editorTab = ref<'overview' | 'json' | 'login'>('overview')
+const editorTab = ref<'overview' | 'json' | 'login' | 'verification'>('overview')
 const editorPanel = ref<InstanceType<typeof SourceEditorPanel> | null>(null)
 const workspaceExpanded = ref(false)
 let workspaceManual = false
@@ -246,6 +247,14 @@ onBeforeUnmount(() => {
 
 const editingSource = ref<BookSource | null>(null)
 const editorText = ref(JSON.stringify(createEmptySource(), null, 2))
+const canVerifySource = computed(() => {
+  if (!editingSource.value) return false
+  try {
+    return JSON.stringify(JSON.parse(editorText.value)) === JSON.stringify(editingSource.value)
+  } catch {
+    return false
+  }
+})
 const sourceLoginLoading = ref(false)
 const loginPreviewVisible = ref(false)
 const loginPreviewUrl = ref('')

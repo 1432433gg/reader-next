@@ -62,17 +62,8 @@
       </div>
     </div>
 
-    <WebViewVerification
-      v-for="request in pendingVerifications"
-      :key="request.id"
-      :request="request"
-      purpose="搜索"
-    />
-    <p v-if="verificationEnded" role="status">书源验证已结束，已收到的搜索结果仍可打开。</p>
     <p v-for="problem in sourceFailures" :key="problem" role="status">{{ problem }}</p>
-
     <BookGrid
-      v-if="pendingVerifications.length === 0 || displayResults.length > 0"
       :books="displayResults"
       :is-search="true"
       :loading="isSearching && displayResults.length === 0"
@@ -97,8 +88,6 @@ import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import { useSourceStore } from '../stores/source'
 import { searchBookMultiSSE } from '../api/search'
-import type { VerificationRequest } from '../api/verification'
-import WebViewVerification from './WebViewVerification.vue'
 import { saveBook } from '../api/bookshelf'
 import BookGrid from './BookGrid.vue'
 import BookDetailModal from './BookDetailModal.vue'
@@ -122,8 +111,6 @@ const {
 } = storeToRefs(shelfStore)
 
 let eventSource: EventSource | null = null
-const pendingVerifications = ref<VerificationRequest[]>([])
-const verificationEnded = ref(false)
 const sourceFailures = ref<string[]>([])
 const showBookDetail = ref(false)
 const selectedBook = ref<Book | SearchBook | null>(null)
@@ -168,7 +155,6 @@ const displayResults = computed<SearchBook[]>(() => {
 })
 
 function closeEventSource() {
-  pendingVerifications.value = []
   if (eventSource) {
     eventSource.close()
     eventSource = null
@@ -192,7 +178,6 @@ function ensureSearchSelection() {
 
 function doSearch(key: string) {
   closeEventSource()
-  verificationEnded.value = false
   sourceFailures.value = []
   const searchParams = {
     key,
@@ -242,15 +227,6 @@ function doSearch(key: string) {
     } catch { /* skip */ }
   }
 
-  eventSource.addEventListener('verification', (event) => {
-    const pending = JSON.parse(event.data) as VerificationRequest
-    pendingVerifications.value = [...pendingVerifications.value.filter(item => item.id !== pending.id), pending]
-  })
-  eventSource.addEventListener('verification_end', (event) => {
-    const result = JSON.parse(event.data) as { id: string; ok: boolean }
-    pendingVerifications.value = pendingVerifications.value.filter(item => item.id !== result.id)
-    if (!result.ok) verificationEnded.value = true
-  })
   eventSource.addEventListener('source_failure', (event) => {
     const { errorMsg } = JSON.parse(event.data)
     if (typeof errorMsg === 'string' && !sourceFailures.value.includes(errorMsg)) {
@@ -259,7 +235,7 @@ function doSearch(key: string) {
   })
   eventSource.addEventListener('end', () => {
     shelfStore.isSearching = false
-    if (!verificationEnded.value && sourceFailures.value.length === 0) {
+    if (!sourceFailures.value.length) {
       shelfStore.cacheSearchResults({ ...searchParams, results: shelfStore.searchResults })
     }
     closeEventSource()

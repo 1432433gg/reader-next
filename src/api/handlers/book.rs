@@ -1,6 +1,6 @@
 use crate::api::auth::AuthContext;
 use crate::api::AppState;
-use crate::crawler::webview_verification::{foreground, SessionAction, SessionReply};
+use crate::crawler::webview_verification::{SessionAction, SessionReply};
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{
     book::Book,
@@ -206,8 +206,6 @@ pub struct SearchBookMultiSseRequest {
     search_size: Option<i32>,
     #[serde(rename = "concurrentCount")]
     concurrent_count: Option<i32>,
-    #[serde(default)]
-    interactive: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1105,32 +1103,73 @@ pub async fn webview_verification_action(
     auth: AuthContext,
     Json(action): Json<SessionAction>,
 ) -> Result<Json<ApiResponse<SessionReply>>, AppError> {
-    let user = state.user_service
-        .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
-        .await
-        .map_err(|_| AppError::BadRequest("NEED_LOGIN".to_string()))?;
+    let user = workspace_verification_user(&state, &auth).await?;
     let reply = state.book_service.verification_action(&user, action).await?;
     Ok(Json(ApiResponse::ok(reply)))
 }
 
-pub async fn get_book_content_interactive(
-    state: State<AppState>,
+async fn workspace_verification_user(state: &AppState, auth: &AuthContext) -> Result<String, AppError> {
+    if state.config.secure {
+        return state.user_service.resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns()).await;
+    }
+    if let Some(token) = auth.access_token() {
+        if let Some(user) = state.user_service.check_auth(token).await? {
+            return Ok(user.username);
+        }
+    }
+    Err(AppError::BadRequest("NEED_LOGIN".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceVerificationProbe {
+    book_source_url: String,
+    keyword: String,
+    chapter: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceVerificationStatus {
+    book_source_url: String,
+}
+
+pub async fn workspace_verification_status(
+    State(state): State<AppState>,
     auth: AuthContext,
-    query: Query<BookContentRequest>,
-    body: Bytes,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    Json(query): Json<WorkspaceVerificationStatus>,
+) -> Result<Json<ApiResponse<bool>>, AppError> {
+    let user = workspace_verification_user(&state, &auth).await?;
+    let source = state.book_source_service.get(&user, &query.book_source_url).await?
+        .ok_or_else(|| AppError::NotFound("未找到已保存的书源".into()))?;
+    Ok(Json(ApiResponse::ok(state.book_service.verification_active(&user, &source).await?)))
+}
+
+pub async fn start_workspace_verification(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(probe): Json<WorkspaceVerificationProbe>,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, AppError> {
+    let user = workspace_verification_user(&state, &auth).await?;
+    let source = state.book_source_service.get(&user, &probe.book_source_url).await?
+        .ok_or_else(|| AppError::NotFound("未找到已保存的书源".into()))?;
+    let keyword = probe.keyword.trim().to_owned();
+    if keyword.is_empty() || keyword.chars().count() > 120 {
+        return Err(AppError::BadRequest("请输入不超过 120 个字符的测试关键词".into()));
+    }
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
-        let output = foreground(tx.clone(), get_book_content(state, auth, query, body)).await;
+        let output = state.book_service.verify_source_in_workspace(&user, &source, &keyword, probe.chapter, tx.clone()).await;
         let result = match output {
-            Ok(Json(response)) => response,
-            Err(error) => ApiResponse::err(error.to_string()),
+            Ok(outcome) => ApiResponse::ok(outcome),
+            Err(AppError::BadRequest(message) | AppError::Upstream(message)) => ApiResponse::err(message),
+            Err(_) => ApiResponse::err("书源验证暂时不可用"),
         };
-        if let Ok(event) = Event::default().event("chapter").json_data(result) {
+        if let Ok(event) = Event::default().event("workspace_result").json_data(result) {
             let _ = tx.send(event).await;
         }
     });
-    Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
+    Ok(Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default()))
 }
 
 pub async fn get_book_content(
@@ -2327,7 +2366,6 @@ pub async fn search_book_multi_sse(
 
     let (tx, rx) = mpsc::channel::<Event>(16);
     let state_clone = state.clone();
-    let interactive = q.interactive;
 
     tokio::spawn(async move {
         if key.trim().is_empty() {
@@ -2410,10 +2448,8 @@ pub async fn search_book_multi_sse(
                 let k = key.clone();
                 let cur_idx = idx;
                 let user_ns_value = user_ns.clone();
-                let events = tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    let search = svc.search_book(&user_ns_value, &source, &k, 1);
-                    let res = if interactive { foreground(events, search).await } else { search.await };
+                    let res = svc.search_book(&user_ns_value, &source, &k, 1).await;
                     (cur_idx, source.book_source_name, res)
                 }));
                 idx += 1;
@@ -2437,17 +2473,17 @@ pub async fn search_book_multi_sse(
                     }
                     Ok((cur_idx, _source_name, Err(e))) => {
                         last_idx = cur_idx;
-                        if interactive {
-                            if let AppError::Upstream(message) = &e {
-                                if message.starts_with("站点") || message.starts_with("WebView") {
-                                    let label = if message.starts_with("WebView") {
-                                        "WebView 渲染未完成"
-                                    } else {
-                                        message.as_str()
-                                    };
-                                    let payload = json_err(&format!("{}：{label}", _source_name));
-                                    let _ = tx.send(Event::default().event("source_failure").data(payload)).await;
-                                }
+                        if let AppError::Upstream(message) = &e {
+                            if message.starts_with("站点") || message.starts_with("WebView") {
+                                let label = if message == "站点要求验证" {
+                                    "站点要求验证，请在书源工作区打开验证调试"
+                                } else if message.starts_with("WebView") {
+                                    "WebView 渲染未完成"
+                                } else {
+                                    message.as_str()
+                                };
+                                let payload = json_err(&format!("{}：{label}", _source_name));
+                                let _ = tx.send(Event::default().event("source_failure").data(payload)).await;
                             }
                         }
                         tracing::error!("search_book error from {}: {:?}", _source_name, e);

@@ -1,5 +1,4 @@
 import http from './http'
-import { readInteractiveChapter, type ChapterVerificationOptions } from './verification'
 import type { Book, BookChapter, BookGroup, ChapterUpdateStatus } from '../types'
 
 export function getBookshelf() {
@@ -98,8 +97,7 @@ export function getBookContent(params: {
   bookSourceUrl?: string
   index?: number
   refresh?: number
-}, verification?: ChapterVerificationOptions) {
-  if (verification) return readInteractiveChapter(params, verification)
+}) {
   return http.post<string>('/getBookContent', params).then((r) => r.data)
 }
 

@@ -150,7 +150,8 @@ pub fn build_router(state: AppState) -> Router {
             "/reader3/getBookContent",
             get(handlers::get_book_content).post(handlers::get_book_content),
         )
-        .route("/reader3/getBookContentInteractive", post(handlers::get_book_content_interactive))
+        .route("/reader3/startWorkspaceVerification", post(handlers::start_workspace_verification))
+        .route("/reader3/workspaceVerificationStatus", post(handlers::workspace_verification_status))
         .route("/reader3/webviewVerification", post(handlers::webview_verification_action))
         .route(
             "/reader3/deleteBookCache",

@@ -3,6 +3,8 @@ use crate::crawler::{
     url_analyzer::webview_link,
 };
 use crate::error::error::AppError;
+use crate::model::book_source::{book_source_from_value, BookSource};
+use crate::storage::db::repo::BookSourceRepo;
 use crate::util::{
     hash::md5_hex,
     text::{normalize_source_url, repair_encoded_url},
@@ -11,6 +13,7 @@ use crate::util::{
 use anyhow::{anyhow, ensure};
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
@@ -33,6 +36,30 @@ pub(super) struct RemoteSession {
 pub(super) enum RenderOutcome {
     Ready(FetchResponse),
     Verification(RemoteSession),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct SourceScope {
+    user: String,
+    source: String,
+    revision: String,
+}
+
+impl SourceScope {
+    fn new(user: &str, source: &BookSource, generation: &str) -> anyhow::Result<Self> {
+        let digest = |input: &[u8]| hex::encode(Sha256::digest(input));
+        Ok(Self {
+            user: digest(user.as_bytes()),
+            source: digest(normalize_source_url(&source.book_source_url).as_bytes()),
+            revision: digest(&serde_json::to_vec(&serde_json::json!([generation, source]))?),
+        })
+    }
+
+    fn attach(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("x-webview-user", self.user.as_str())
+            .header("x-webview-source", self.source.as_str())
+            .header("x-webview-revision", self.revision.as_str())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +98,14 @@ struct RenderRequest<'a> {
 }
 
 impl RemoteWebView {
+    pub(super) async fn saved_scope(&self, user: &str, source: &BookSource) -> anyhow::Result<Option<SourceScope>> {
+        let stored = BookSourceRepo::new(self.pool.clone()).verification_source(user, &source.book_source_url).await?;
+        let Some((json, generation)) = stored else { return Ok(None) };
+        let saved = book_source_from_value(serde_json::from_str(&json)?)?;
+        if serde_json::to_value(&saved)? != serde_json::to_value(source)? { return Ok(None); }
+        Ok(Some(SourceScope::new(user, &saved, &generation)?))
+    }
+
     pub fn new(base_url: &str, timeout: Duration, pool: SqlitePool) -> anyhow::Result<Self> {
         let mut endpoint = http_url(base_url)
             .ok_or_else(|| anyhow!("REMOTE_WEBVIEW_URL must be an HTTP(S) service URL"))?;
@@ -98,10 +133,31 @@ impl RemoteWebView {
     }
 
     pub async fn fetch(&self, req: &RequestSpec) -> anyhow::Result<FetchResponse> {
-        match self.begin(req, false).await? {
-            RenderOutcome::Ready(response) => Ok(response),
-            RenderOutcome::Verification(_) => anyhow::bail!("站点要求验证"),
+        let response = self.send_render(req, self.client.post(self.endpoint.clone())).await?;
+        Self::read_document(response, Some(&req.url)).await
+    }
+
+    pub async fn fetch_for_source(&self, req: &RequestSpec, user: &str, source: &BookSource) -> anyhow::Result<FetchResponse> {
+        if self.verification.token.is_none() {
+            return self.fetch(req).await;
         }
+        let Some(scope) = self.saved_scope(user, source).await? else { return self.fetch(req).await };
+        let request = scope.attach(self.private_request("/verification/render")?);
+        let response = self.send_render(req, request).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return self.fetch(req).await;
+        }
+        Self::read_document(response, Some(&req.url)).await
+    }
+
+    pub async fn verified_source_active(&self, user: &str, source: &BookSource) -> anyhow::Result<bool> {
+        if self.verification.token.is_none() { return Ok(false); }
+        let Some(scope) = self.saved_scope(user, source).await? else { return Ok(false) };
+        let response = scope.attach(self.private_request("/verification/status")?)
+            .send().await.map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))?;
+        if response.status() == StatusCode::NOT_FOUND { return Ok(false); }
+        ensure!(response.status().is_success(), "书源验证暂时不可用");
+        Ok(response.json::<serde_json::Value>().await?["active"].as_bool() == Some(true))
     }
 
     pub fn with_verification_token(mut self, token: &str) -> anyhow::Result<Self> {
@@ -112,7 +168,7 @@ impl RemoteWebView {
         Ok(self)
     }
 
-    pub(super) async fn begin(&self, req: &RequestSpec, interactive: bool) -> anyhow::Result<RenderOutcome> {
+    async fn send_render(&self, req: &RequestSpec, request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
         let mut headers = req
             .headers
             .iter()
@@ -136,16 +192,20 @@ impl RemoteWebView {
             js_source: req.web_js.as_deref(),
             wait_ms: req.web_view_delay_time,
         };
-        let mut request = self.client.post(self.endpoint.clone()).json(&payload);
-        let token = self.verification.token.as_ref().filter(|_| interactive);
-        if let Some(token) = token {
-            request = request.header("x-webview-interactive-token", token.clone());
+        request.json(&payload).send().await
+            .map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))
+    }
+
+    pub(super) async fn begin_workspace(&self, req: &RequestSpec, scope: &SourceScope) -> anyhow::Result<RenderOutcome> {
+        let request = scope.attach(self.private_request("/verification/start")?);
+        let response = self.send_render(req, request).await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => anyhow::bail!("当前 WebView 服务不支持工作区验证"),
+            StatusCode::CONFLICT => anyhow::bail!("已有书源验证正在进行"),
+            StatusCode::SERVICE_UNAVAILABLE => anyhow::bail!("WebView 服务暂时繁忙或不可用"),
+            _ => {}
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))?;
-        if token.is_some() && response.status() == StatusCode::ACCEPTED {
+        if response.status() == StatusCode::ACCEPTED {
             let pending = response.json::<RemoteSession>().await?;
             ensure!(
                 http_url(&pending.origin).is_some_and(|url| url.origin().ascii_serialization() == pending.origin),
@@ -208,17 +268,20 @@ impl RemoteWebView {
         operation: &'static str,
         input: Option<&serde_json::Value>,
     ) -> anyhow::Result<reqwest::Response> {
-        let token = self.verification.token.as_ref().ok_or_else(|| anyhow!("interactive WebView unavailable"))?;
-        let mut endpoint = self.endpoint.clone();
-        let prefix = endpoint.path().trim_end_matches("/render.html");
-        endpoint.set_path(&format!("{prefix}/verification/{id}/{operation}"));
-        let mut request = self.client.post(endpoint)
-            .header("x-webview-interactive-token", token.clone())
+        let mut request = self.private_request(&format!("/verification/{id}/{operation}"))?
             .timeout(Duration::from_secs(5));
         if let Some(input) = input {
             request = request.json(input);
         }
         request.send().await.map_err(|error| anyhow!("WebView verification request failed: {}", error.without_url()))
+    }
+
+    fn private_request(&self, path: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        let token = self.verification.token.as_ref().ok_or_else(|| anyhow!("WebView 服务未启用工作区验证"))?;
+        let mut endpoint = self.endpoint.clone();
+        let prefix = endpoint.path().trim_end_matches("/render.html");
+        endpoint.set_path(&format!("{prefix}{path}"));
+        Ok(self.client.post(endpoint).header("x-webview-interactive-token", token.clone()))
     }
 
     pub async fn remember_request(

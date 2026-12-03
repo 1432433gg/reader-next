@@ -1,9 +1,4 @@
 <template>
-  <section class="verification-notice">
-    <strong>站点要求验证</strong>
-    <p>{{ request.source }} · 完成验证后继续{{ purpose }}</p>
-    <button type="button" class="primary" @click="open">继续验证</button>
-  </section>
   <dialog ref="dialog" class="verification-panel" :aria-labelledby="titleId" @cancel.prevent="cancel" @keydown.stop>
     <header>
       <h2 :id="titleId">书源验证</h2>
@@ -31,16 +26,16 @@
       <button type="button" aria-label="切换站点内的焦点" @click="act({ kind: 'key', key: 'Tab' })">Tab</button>
     </form>
     <p v-if="problem && image" role="status">{{ problem }}</p>
-    <p v-else-if="image" role="status">验证通过后自动返回{{ purpose }}</p>
+    <p v-else-if="image" role="status">验证通过后返回书源工作区</p>
     <button class="cancel" type="button" @click="cancel">取消验证</button>
   </dialog>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { verificationAction, type VerificationInput, type VerificationRequest } from '../api/verification'
 
-const props = defineProps<{ request: VerificationRequest; purpose: '搜索' | '阅读' }>()
+const props = defineProps<{ request: VerificationRequest }>()
 const emit = defineEmits<{ cancel: [id: string] }>()
 const titleId = `verification-title-${props.request.id}`
 const dialog = ref<HTMLDialogElement | null>(null)
@@ -179,15 +174,13 @@ async function sendText() {
   if (await act({ kind: 'text', text: typed.value })) typed.value = ''
 }
 
+onMounted(open)
 onBeforeUnmount(stop)
 </script>
 
 <style scoped>
-.verification-notice { max-width: 34rem; margin: 1rem auto; padding: 1.5rem; border: 1px solid var(--border-color, #bcbcbc); border-radius: 1rem; text-align: center; }
-.verification-notice strong { font-size: 1.15rem; }
-.verification-notice p, .verification-panel p { margin: .5rem 0; overflow-wrap: anywhere; }
+.verification-panel p { margin: .5rem 0; overflow-wrap: anywhere; }
 button { min-height: 44px; padding: .4rem .8rem; background: transparent; color: inherit; border: 1px solid var(--border-color, #aaa); border-radius: .7rem; cursor: pointer; }
-.primary { width: min(100%, 18rem); color: #fff; background: #9b4c05; border-color: transparent; }
 .verification-panel { box-sizing: border-box; inset: 0; margin: auto; width: min(100%, 29rem); max-height: calc(100dvh - env(safe-area-inset-top)); padding: .75rem .85rem max(.85rem, env(safe-area-inset-bottom)); border: 0; border-radius: 1.1rem; color: var(--text-color, #252524); background: var(--bg-color, #faf8f6); text-align: center; }
 .verification-panel::backdrop { background: rgb(0 0 0 / .46); }
 .verification-panel header { display: flex; align-items: center; justify-content: space-between; }
