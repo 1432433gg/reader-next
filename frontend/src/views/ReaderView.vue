@@ -292,6 +292,7 @@ import { applySystemTheme } from '../utils/systemUi'
 import { countBrowserBookCache } from '../utils/browserCache'
 import { APP_VIEWPORT_CHANGE_EVENT, syncViewportSize } from '../utils/viewport'
 import { isReaderInteractiveClickTarget } from '../utils/readerClick'
+import { splitIndentedChapterParagraph } from '../utils/chapterParagraphs'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
 import type { Book } from '../types'
 
@@ -499,7 +500,7 @@ const currentFontFamily = computed(() => {
 
 function formatChapterHtml(rawText: string) {
   if (!rawText) return ''
-  let text = rawText
+  let text = splitIndentedChapterParagraph(rawText)
 
   if (showSearch.value && searchQuery.value) {
     try {
