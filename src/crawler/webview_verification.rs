@@ -122,13 +122,13 @@ impl RemoteWebView {
         user: &str,
         source: &BookSource,
         events: mpsc::Sender<Event>,
-        validate: impl FnOnce(&FetchResponse) -> anyhow::Result<()>,
+        validate: impl FnOnce(FetchResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<WorkspaceOutcome> {
         ensure!(!events.is_closed(), "已取消书源验证");
         let scope = self.saved_scope(user, source).await?.ok_or_else(|| anyhow!("书源已修改，请保存后重新验证"))?;
         match self.begin_workspace(request, &scope).await? {
             RenderOutcome::Ready(document) => {
-                validate(&document)?;
+                validate(document)?;
                 Ok(WorkspaceOutcome::Unnecessary)
             }
             RenderOutcome::Verification(session) => {
@@ -190,7 +190,7 @@ impl PendingRender {
         user: &str,
         source: &BookSource,
         scope: SourceScope,
-        validate: impl FnOnce(&FetchResponse) -> anyhow::Result<()>,
+        validate: impl FnOnce(FetchResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<WorkspaceOutcome> {
         let id = self.guard.id;
         let events = &self.events;
@@ -218,7 +218,7 @@ impl PendingRender {
                 settled.unwrap_or_else(|_| Err(anyhow!("书源验证已过期")))
             }
         }?;
-        validate(&document)?;
+        validate(document)?;
         ensure!(self.guard.renderer.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
         ensure!(!events.is_closed() && !*self.cancelled.borrow(), "已取消书源验证");
         let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;

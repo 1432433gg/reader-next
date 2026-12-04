@@ -184,6 +184,7 @@ impl BookService {
         }
         self.apply_source_cookie(user, source, &mut request).await;
         renderer.verify_workspace(&request, user, source, events, |page| {
+            let page = apply_login_check_js(source, page);
             anyhow::ensure!(page.is_successful, "站点返回 HTTP {}", page.status);
             let usable = if chapter.is_some() {
                 let parsed = self.parser.try_content(source, &page.body, &page.url)?;
