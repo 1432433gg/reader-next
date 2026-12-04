@@ -28,7 +28,7 @@ RUN apt-get -o Acquire::Retries=3 update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-LABEL org.opencontainers.image.version="1.2.3" \
+LABEL org.opencontainers.image.version="1.2.4" \
       io.reader-next.bundled-webview="1"
 RUN useradd --system --uid 10001 --create-home --home-dir /app reader
 COPY --from=backend-builder /app/reader-next /app/reader-next

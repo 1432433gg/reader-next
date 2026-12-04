@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tags: ${{ steps.tags.outputs.tags }}
+      version: ${{ steps.tags.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve image tags before pushing
@@ -33,6 +34,9 @@ jobs:
           EXTRA_TAG: ${{ inputs.image_tag }}
         run: |
           tags=$(bash scripts/image-tags.sh "$GITHUB_REF" "$GITHUB_EVENT_NAME" "$EXTRA_TAG")
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            printf 'version=%s\n' "${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          fi
           printf 'tags=%s\n' "$(paste -sd, <<< "$tags")" >> "$GITHUB_OUTPUT"
 
   build:
@@ -69,6 +73,7 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: latest=false
+          labels: ${{ needs.tags.outputs.version && format('org.opencontainers.image.version={0}', needs.tags.outputs.version) || '' }}
 
       - name: Build and push digest
         id: build
@@ -124,9 +129,10 @@ jobs:
           IMAGE_TAGS: ${{ needs.tags.outputs.tags }}
         run: |
           set -euo pipefail
-          if [[ $IMAGE_TAGS == 1.2.1 || $IMAGE_TAGS == 1.2.2 || $IMAGE_TAGS == 1.2.3 ]]; then
-            if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$IMAGE_TAGS" 2>&1); then
-              echo "Reader $IMAGE_TAGS is already published; compare the existing digest before resuming." >&2
+          numeric_tag=${IMAGE_TAGS%%,*}
+          if [[ $numeric_tag == 1.2.1 || $numeric_tag == 1.2.2 || $numeric_tag == 1.2.3 || $numeric_tag == 1.2.4 ]]; then
+            if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$numeric_tag" 2>&1); then
+              echo "Reader $numeric_tag is already published; compare the existing digest before resuming." >&2
               exit 1
             fi
             if ! grep -Eqi 'not found|manifest unknown' <<< "$result"; then
