@@ -1,5 +1,8 @@
 use crate::api::auth::AuthContext;
 use crate::api::AppState;
+use crate::crawler::remote_webview::{
+    WEBVIEW_DOCUMENT_FAILED, WEBVIEW_EMPTY_DOCUMENT, WEBVIEW_RENDER_TIMEOUT,
+};
 use crate::crawler::webview_verification::{SessionAction, SessionReply};
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{
@@ -2477,6 +2480,11 @@ pub async fn search_book_multi_sse(
                             if message.starts_with("站点") || message.starts_with("WebView") {
                                 let label = if message == "站点要求验证" {
                                     "站点要求验证，请在书源工作区打开验证调试"
+                                } else if matches!(
+                                    message.as_str(),
+                                    WEBVIEW_EMPTY_DOCUMENT | WEBVIEW_DOCUMENT_FAILED | WEBVIEW_RENDER_TIMEOUT
+                                ) {
+                                    message.as_str()
                                 } else if message.starts_with("WebView") {
                                     "WebView 渲染未完成"
                                 } else {

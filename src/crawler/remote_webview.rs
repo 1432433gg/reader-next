@@ -18,6 +18,10 @@ use sqlx::SqlitePool;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
+pub(crate) const WEBVIEW_EMPTY_DOCUMENT: &str = "WebView 收到空白页面，请稍后重试或在浏览器中检查书源页面";
+pub(crate) const WEBVIEW_DOCUMENT_FAILED: &str = "WebView 无法读取页面，请重试或检查 WebView 服务日志";
+pub(crate) const WEBVIEW_RENDER_TIMEOUT: &str = "WebView 等待页面加载超时，请稍后重试";
+
 #[derive(Clone)]
 pub struct RemoteWebView {
     endpoint: Url,
@@ -217,11 +221,32 @@ impl RemoteWebView {
     }
 
     pub(super) async fn read_document(response: reqwest::Response, fallback: Option<&str>) -> anyhow::Result<FetchResponse> {
-        ensure!(
-            response.status().is_success(),
-            "WebView service returned HTTP {}",
-            response.status().as_u16()
-        );
+        let service_status = response.status();
+        if !service_status.is_success() {
+            if matches!(service_status, StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT) {
+                let mut reply = response;
+                let mut body = Vec::new();
+                while let Ok(Some(chunk)) = reply.chunk().await {
+                    if chunk.len() > 1024 - body.len() {
+                        body.clear();
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if let Ok(error) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    match (service_status, error["error"].as_str()) {
+                        (StatusCode::BAD_GATEWAY, Some("empty_document")) =>
+                            anyhow::bail!(WEBVIEW_EMPTY_DOCUMENT),
+                        (StatusCode::BAD_GATEWAY, Some("document_failed")) =>
+                            anyhow::bail!(WEBVIEW_DOCUMENT_FAILED),
+                        (StatusCode::GATEWAY_TIMEOUT, Some("render_timeout")) =>
+                            anyhow::bail!(WEBVIEW_RENDER_TIMEOUT),
+                        _ => {}
+                    }
+                }
+            }
+            anyhow::bail!("WebView service returned HTTP {}", service_status.as_u16());
+        }
         let headers = response.headers();
         ensure!(
             !headers.get("x-webview-result").is_some_and(|v| v == "verification_required"),
@@ -416,6 +441,42 @@ fn http_url(value: &str) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn renderer_document_errors_get_bounded_actionable_messages() {
+        use axum::{body::Body, extract::Path, http::Response, routing::get, Router};
+
+        let app = Router::new().route(
+            "/:case",
+            get(|Path(case): Path<String>| async move {
+                let (status, payload) = match case.as_str() {
+                    "blank" => (502, r#"{"error":"empty_document"}"#.to_string()),
+                    "document" => (502, r#"{"error":"document_failed"}"#.to_string()),
+                    "timeout" => (504, r#"{"error":"render_timeout"}"#.to_string()),
+                    "oversized" => (502, format!(r#"{{"error":"empty_document","other":"{}"}}"#, "x".repeat(1024))),
+                    _ => (502, "legacy response with private text".to_string()),
+                };
+                Response::builder().status(status).body(Body::from(payload)).unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new();
+        for (case, expected) in [
+            ("blank", "收到空白页面"),
+            ("document", "无法读取页面"),
+            ("timeout", "等待页面加载超时"),
+            ("oversized", "WebView service returned HTTP 502"),
+            ("legacy", "WebView service returned HTTP 502"),
+        ] {
+            let response = client.get(format!("http://{address}/{case}")).send().await.unwrap();
+            let message = RemoteWebView::read_document(response, None).await.unwrap_err().to_string();
+            assert!(message.contains(expected), "{case}");
+            assert!(!message.contains("private text"), "{case}");
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn a_chapter_request_survives_a_plain_catalog_and_is_bound_to_its_scope() {
