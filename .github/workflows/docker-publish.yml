@@ -130,7 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           numeric_tag=${IMAGE_TAGS%%,*}
-          if [[ $numeric_tag == 1.2.1 || $numeric_tag == 1.2.2 || $numeric_tag == 1.2.3 || $numeric_tag == 1.2.4 ]]; then
+          if [[ $numeric_tag == 1.2.1 || $numeric_tag == 1.2.2 || $numeric_tag == 1.2.3 || $numeric_tag == 1.2.4 || $numeric_tag == 1.2.5 ]]; then
             if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$numeric_tag" 2>&1); then
               echo "Reader $numeric_tag is already published; compare the existing digest before resuming." >&2
               exit 1

@@ -17,7 +17,7 @@ Behavior:
   - If version is provided: release that exact version.
   - If version is omitted: auto-bump latest git tag with patch (+1).
   - 1.2.1, 1.2.2, and 1.2.3 must be given explicitly and version files must already match the reviewed commit.
-  - 1.2.4 must be given explicitly and version files must already match the reviewed commit.
+  - 1.2.4 and 1.2.5 must be given explicitly and version files must already match the reviewed commit.
   - Docker image is published by .github/workflows/docker-publish.yml after the tag is pushed.
   - Default Docker repo: ghcr.io/1432433gg/reader-next
 USAGE
@@ -116,9 +116,9 @@ if [[ $SEMVER == 1.2.1 || $SEMVER == 1.2.2 || $SEMVER == 1.2.3 ]]; then
   MAKE_LATEST=false
   PREALIGNED=true
 fi
-if [[ $SEMVER == 1.2.4 ]]; then
+if [[ $SEMVER == 1.2.4 || $SEMVER == 1.2.5 ]]; then
   if [[ -z $INPUT_VERSION ]]; then
-    echo 'Specify 1.2.4 explicitly to release the reviewed stable commit.' >&2
+    echo "Specify $SEMVER explicitly to release the reviewed stable commit." >&2
     exit 1
   fi
   PREALIGNED=true
@@ -127,7 +127,7 @@ if [[ $SEMVER == 1.2.2 || $SEMVER == 1.2.3 ]]; then
   release_flags+=(--prerelease)
 fi
 notes_flags=(--generate-notes)
-if [[ $SEMVER == 1.2.3 || $SEMVER == 1.2.4 ]]; then
+if [[ $SEMVER == 1.2.3 || $SEMVER == 1.2.4 || $SEMVER == 1.2.5 ]]; then
   notes="$(awk -v heading="## $SEMVER" '$0 == heading { section=1; next } section && /^## / { exit } section { print }' CHANGELOG.md)"
   if [[ -z ${notes//[[:space:]]/} ]]; then
     echo "Missing changelog entry for $SEMVER." >&2
@@ -180,6 +180,7 @@ update_cargo_version() {
 }
 
 if [[ $PREALIGNED == true ]]; then
+  release_commit="$(git rev-parse --verify HEAD)"
   if ! awk -v version="$SEMVER" '/^\[package\]$/ { pkg=1; next } /^\[/ { pkg=0 } pkg && $0 == "version = \"" version "\"" { ok=1 } END { exit !ok }' Cargo.toml ||
      ! awk -v version="$SEMVER" '$0 == "name = \"reader-next\"" { getline; ok=($0 == "version = \"" version "\"") } END { exit !ok }' Cargo.lock ||
      ! node -e 'const v=process.argv[1], p=require("./frontend/package.json"), l=require("./frontend/package-lock.json"); process.exit([p.version, l.version, l.packages[""].version].every(x => x===v) ? 0 : 1)' "$SEMVER" ||
@@ -214,11 +215,12 @@ else
   if ! git diff --cached --quiet; then
     git commit -m "release: ${TAG}"
   fi
+  release_commit="$(git rev-parse --verify HEAD)"
 fi
-git tag -a "$TAG" -m "$TAG"
+git tag -a "$TAG" -m "$TAG" "$release_commit"
 
 echo "Pushing git refs..."
-git push --atomic origin "$current_branch" "$TAG"
+git push --atomic origin "$release_commit:refs/heads/$current_branch" "$TAG"
 
 echo "Creating GitHub release..."
 gh release create "$TAG" \
