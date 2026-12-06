@@ -126,7 +126,8 @@ impl RuleEngine {
                     self.search_books_json(source, body, base_url, &rule, list_rule, strict)?
                 }
                 ParseMode::XPath => {
-                    self.search_books_xpath(source, body, base_url, &rule, list_rule)
+                    let books = self.search_books_xpath(source, body, base_url, &rule, list_rule);
+                    if strict { books? } else { books.unwrap_or_default() }
                 }
                 ParseMode::Js => {
                     let books = self.search_books_js(source, body, base_url, &rule, list_rule);
@@ -185,9 +186,8 @@ impl RuleEngine {
                     self.search_books_json(source, body, base_url, &rule, list_rule, false)
                         .unwrap_or_default()
                 }
-                ParseMode::XPath => {
-                    self.search_books_xpath(source, body, base_url, &rule, list_rule)
-                }
+                ParseMode::XPath => self.search_books_xpath(source, body, base_url, &rule, list_rule)
+                    .unwrap_or_default(),
                 ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule)
                     .unwrap_or_default(),
                 ParseMode::Regex => self.search_books_regex(source, body, base_url, &rule, list_rule)
@@ -806,16 +806,14 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
-    ) -> Vec<SearchBook> {
+    ) -> anyhow::Result<Vec<SearchBook>> {
+        let xpath = compile_xpath(self.strip_mode_prefix(list_rule))?;
         let package = match sxd_document::parser::parse(body) {
             Ok(p) => p,
-            Err(_) => return vec![],
+            Err(_) => return Ok(Vec::new()),
         };
         let document = package.as_document();
-        let items = xpath_select_nodes(
-            sxd_xpath::nodeset::Node::Root(document.root()),
-            self.strip_mode_prefix(list_rule),
-        );
+        let items = evaluate_xpath_nodes(&xpath, sxd_xpath::nodeset::Node::Root(document.root()))?;
         let mut out = Vec::with_capacity(items.len());
 
         for item in items {
@@ -848,7 +846,7 @@ impl RuleEngine {
             });
         }
 
-        out
+        Ok(out)
     }
 
     fn search_books_json(
@@ -858,14 +856,19 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
-        require_document: bool,
+        strict: bool,
     ) -> anyhow::Result<Vec<SearchBook>> {
         let v: Value = match serde_json::from_str(body) {
             Ok(v) => v,
-            Err(_) if require_document => return Err(WorkspaceJsonUnavailable.into()),
+            Err(_) if strict => return Err(WorkspaceJsonUnavailable.into()),
             Err(_) => return Ok(vec![]),
         };
-        let items = jsonpath::jsonpath_query(&v, self.strip_mode_prefix(list_rule));
+        let list_rule = self.strip_mode_prefix(list_rule);
+        let items = if strict {
+            jsonpath::try_jsonpath_query(&v, list_rule)?
+        } else {
+            jsonpath::jsonpath_query(&v, list_rule)
+        };
         let mut out = Vec::with_capacity(items.len());
         let mut first_failed_field = None;
         for (row, item) in items.into_iter().enumerate() {
@@ -1855,17 +1858,26 @@ fn xpath_select_nodes<'a>(
     node: sxd_xpath::nodeset::Node<'a>,
     xpath: &str,
 ) -> Vec<sxd_xpath::nodeset::Node<'a>> {
-    let xpath = xpath.trim();
-    if xpath.is_empty() {
-        return vec![];
-    }
-    let context = XPathContext::new();
-    match XPathFactory::new().build(xpath) {
-        Ok(Some(expr)) => match expr.evaluate(&context, node) {
-            Ok(XPathValue::Nodeset(ns)) => ns.document_order(),
-            _ => vec![],
-        },
-        _ => vec![],
+    compile_xpath(xpath)
+        .and_then(|expression| evaluate_xpath_nodes(&expression, node))
+        .unwrap_or_default()
+}
+
+fn compile_xpath(xpath: &str) -> anyhow::Result<sxd_xpath::XPath> {
+    XPathFactory::new()
+        .build(xpath.trim())
+        .map_err(|_| anyhow::anyhow!("invalid XPath list expression"))?
+        .ok_or_else(|| anyhow::anyhow!("empty XPath list expression"))
+}
+
+fn evaluate_xpath_nodes<'a>(
+    expression: &sxd_xpath::XPath,
+    node: sxd_xpath::nodeset::Node<'a>,
+) -> anyhow::Result<Vec<sxd_xpath::nodeset::Node<'a>>> {
+    match expression.evaluate(&XPathContext::new(), node) {
+        Ok(XPathValue::Nodeset(nodes)) => Ok(nodes.document_order()),
+        Ok(_) => anyhow::bail!("XPath list expression must select nodes"),
+        Err(_) => anyhow::bail!("XPath list expression failed"),
     }
 }
 

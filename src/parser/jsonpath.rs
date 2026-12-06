@@ -1,31 +1,31 @@
 use serde_json::Value;
 
 pub fn jsonpath_query(value: &Value, rule: &str) -> Vec<Value> {
-    if let Some(rendered) = render_embedded_paths(value, rule) {
-        return vec![Value::String(rendered)];
+    query(value, rule, false).unwrap_or_default()
+}
+
+pub(crate) fn try_jsonpath_query(value: &Value, rule: &str) -> anyhow::Result<Vec<Value>> {
+    query(value, rule, true)
+}
+
+fn query(value: &Value, rule: &str, strict: bool) -> anyhow::Result<Vec<Value>> {
+    if let Some(rendered) = render_embedded_paths(value, rule, strict)? {
+        return Ok(vec![Value::String(rendered)]);
     }
-    if let Ok(res) = jsonpath_lib::select(value, rule) {
-        let mut out = Vec::new();
-        for item in res {
-            match item {
-                Value::Array(items) => {
-                    out.extend(items.iter().cloned());
-                }
-                other => out.push(other.clone()),
-            }
+    let mut out = Vec::new();
+    for item in jsonpath_lib::select(value, rule)? {
+        match item {
+            Value::Array(items) => out.extend(items.iter().cloned()),
+            other => out.push(other.clone()),
         }
-        out
-    } else {
-        vec![]
     }
+    Ok(out)
 }
 
 pub fn jsonpath_first_string(value: &Value, rule: &str) -> Option<String> {
-    if let Some(rendered) = render_embedded_paths(value, rule) {
-        return Some(rendered);
-    }
-    let res = jsonpath_query(value, rule);
-    res.first().and_then(|v| value_to_string(v))
+    jsonpath_query(value, rule)
+        .first()
+        .and_then(value_to_string)
 }
 
 pub fn value_to_string(v: &Value) -> Option<String> {
@@ -45,22 +45,54 @@ pub fn value_to_string(v: &Value) -> Option<String> {
     }
 }
 
-fn render_embedded_paths(value: &Value, rule: &str) -> Option<String> {
+fn render_embedded_paths(
+    value: &Value,
+    rule: &str,
+    strict: bool,
+) -> anyhow::Result<Option<String>> {
     if !rule.contains("{$") {
-        return None;
+        return Ok(None);
     }
     let re = regex::Regex::new(r"\{\s*(\$[^}]+)\}").unwrap();
-    let mut replaced_any = false;
-    let rendered = re
-        .replace_all(rule, |captures: &regex::Captures| {
-            replaced_any = true;
-            let path = captures.get(1).map(|m| m.as_str()).unwrap_or_default();
-            jsonpath_first_string(value, path).unwrap_or_default()
-        })
-        .into_owned();
-    if replaced_any {
-        Some(rendered)
+    let mut rendered = String::new();
+    let mut end = 0;
+    for captures in re.captures_iter(rule) {
+        let span = captures.get(0).expect("matched template");
+        let path = &captures[1];
+        rendered.push_str(&rule[end..span.start()]);
+        let fields = if strict {
+            try_jsonpath_query(value, path)?
+        } else {
+            jsonpath_query(value, path)
+        };
+        if let Some(text) = fields.first().and_then(value_to_string) {
+            rendered.push_str(&text);
+        }
+        end = span.end();
+    }
+    if end == 0 {
+        anyhow::ensure!(!strict, "invalid embedded JSONPath");
     } else {
-        Some(String::new())
+        rendered.push_str(&rule[end..]);
+    }
+    Ok(Some(rendered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_queries_keep_supported_embedded_paths_and_report_malformed_paths() {
+        let value = serde_json::json!({"name": "Book"});
+        assert_eq!(
+            try_jsonpath_query(&value, "title={$.name}, unknown={$.missing}").unwrap(),
+            vec![Value::String("title=Book, unknown=".to_owned())]
+        );
+        assert!(try_jsonpath_query(&value, "title={$.name[}").is_err());
+        assert_eq!(
+            jsonpath_query(&value, "title={$.name[}"),
+            vec![Value::String("title=".to_owned())]
+        );
     }
 }

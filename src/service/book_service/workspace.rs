@@ -390,6 +390,60 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_distinguishes_malformed_paths_from_valid_empty_lists() {
+        let engine = RuleEngine::default();
+        let url = "https://book.example.test/search";
+        let scenarios = [
+            (
+                "<html><article><a href='/book'>Book</a></article></html>",
+                "./a/text()",
+                "./a/@href",
+                "@xpath://article",
+                "@xpath://missing",
+                "@xpath://article[",
+            ),
+            (
+                r#"{"books":[{"title":"Book","link":"/book"}]}"#,
+                "$.title",
+                "$.link",
+                "@json:$.books[*]",
+                "@json:$.absent[*]",
+                "@json:$.books[",
+            ),
+        ];
+        for (body, title_rule, link_rule, positive, missing, malformed) in scenarios {
+            let mut source = BookSource {
+                rule_search: Some(SearchRule {
+                    book_list: Some(positive.to_owned()),
+                    name: Some(title_rule.to_owned()),
+                    book_url: Some(link_rule.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let books = engine
+                .try_workspace_search_books(&source, body, url)
+                .unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].name, "Book");
+            assert_eq!(books[0].book_url, "https://book.example.test/book");
+            source.rule_search.as_mut().unwrap().book_list = Some(missing.to_owned());
+            assert!(engine
+                .try_workspace_search_books(&source, body, url)
+                .unwrap()
+                .is_empty());
+            source.rule_search.as_mut().unwrap().book_list = Some(malformed.to_owned());
+            assert!(engine
+                .try_workspace_search_books(&source, body, url)
+                .is_err());
+            assert!(engine
+                .try_search_books(&source, body, url)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn workspace_search_distinguishes_rule_errors_and_absent_json_from_no_matches() {
         let engine = RuleEngine::default();
         let body = "<main>Readable page</main>";
