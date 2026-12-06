@@ -405,27 +405,37 @@ fn expand_range(len: usize, start: Option<i32>, end: Option<i32>, step: i32) -> 
     indices
 }
 
+const LIST_OPERATORS: &[&str] = &["&&", "||", "%%"];
+
+fn list_parts(selector: &str) -> Vec<String> {
+    // The @@ suffix is handled separately by text extraction.
+    let selector = selector.split("@@").next().unwrap_or_default();
+    split_top_level(selector.trim(), &["@"]).parts
+}
+
+pub(crate) fn validate_list_selector(selector: &str) -> anyhow::Result<()> {
+    let mut parts = list_parts(selector);
+    if LIST_OPERATORS.iter().any(|op| parts[0].contains(op)) {
+        parts = split_top_level(&parts[0], LIST_OPERATORS).parts;
+    }
+    for part in parts {
+        if let SelectorBase::Css(css) = parse_selector_with_index(&part).base {
+            Selector::parse(&css).map_err(|_| anyhow::anyhow!("invalid CSS list selector"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Select elements with Legado rule syntax
 pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
-    let selector = selector.trim();
-
-    // Split by @ first to get the base selector (handle @@ separately in text extraction)
-    let sel_text = selector.split("@@").next().unwrap_or(selector).trim();
-    let split = split_top_level(sel_text, &["@"]);
-    let sel_text = split
-        .parts
-        .first()
-        .map(String::as_str)
-        .unwrap_or(sel_text)
-        .trim();
-
-    // Handle list combination operators at the top level
-    if sel_text.contains("&&") || sel_text.contains("||") || sel_text.contains("%%") {
-        return select_with_combination(doc, sel_text);
+    let parts = list_parts(selector);
+    let first = &parts[0];
+    if LIST_OPERATORS.iter().any(|op| first.contains(op)) {
+        return select_with_combination(doc, first);
     }
 
-    let mut matches = collect_matches(doc, &parse_selector_with_index(sel_text));
-    for part in split.parts.iter().skip(1) {
+    let mut matches = collect_matches(doc, &parse_selector_with_index(first));
+    for part in parts.iter().skip(1) {
         let parsed = parse_selector_with_index(part);
         matches = matches
             .into_iter()
@@ -437,7 +447,7 @@ pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
 
 /// Handle list combination operators
 fn select_with_combination<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>> {
-    let split = split_top_level(rule, &["&&", "||", "%%"]);
+    let split = split_top_level(rule, LIST_OPERATORS);
     let rules = split.parts;
 
     if rules.is_empty() {

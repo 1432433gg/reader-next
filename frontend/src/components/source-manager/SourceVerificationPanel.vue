@@ -24,7 +24,14 @@
       </form>
       <p v-if="message" role="status">{{ message }}</p>
       <template v-if="result?.status === 'search'">
-        <p v-if="result.count" role="status">搜索完成，找到 {{ result.count }} 条结果。首条结果为《{{ result.title }}》。</p>
+        <p v-if="result.count" role="status">
+          搜索完成，找到 {{ result.count }} 条结果。首条结果为《<a
+            v-if="result.bookUrl"
+            :href="result.bookUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+          >{{ result.title }}</a><template v-else>{{ result.title }}</template>》。
+        </p>
         <p v-else role="status">站点返回了可读页面，当前规则未匹配到搜索结果。</p>
       </template>
       <div v-else-if="result?.status === 'chapter'" role="status">

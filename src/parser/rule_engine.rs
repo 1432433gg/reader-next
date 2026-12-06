@@ -15,6 +15,10 @@ use sxd_xpath::{Context as XPathContext, Factory as XPathFactory, Value as XPath
 #[derive(Clone, Default)]
 pub struct RuleEngine;
 
+#[derive(Debug, thiserror::Error)]
+#[error("workspace did not receive a valid JSON document")]
+pub(crate) struct WorkspaceJsonUnavailable;
+
 #[derive(Debug, Clone, PartialEq)]
 enum ParseMode {
     Css,      // CSS selector
@@ -119,7 +123,7 @@ impl RuleEngine {
             let mode = self.detect_mode(list_rule, body);
             let mut results = match mode {
                 ParseMode::JsonPath => {
-                    self.search_books_json(source, body, base_url, &rule, list_rule)?
+                    self.search_books_json(source, body, base_url, &rule, list_rule, strict)?
                 }
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
@@ -129,9 +133,15 @@ impl RuleEngine {
                     if strict { books? } else { books.unwrap_or_default() }
                 }
                 ParseMode::Regex => {
-                    self.search_books_regex(source, body, base_url, &rule, list_rule)
+                    let books = self.search_books_regex(source, body, base_url, &rule, list_rule);
+                    if strict { books? } else { books.unwrap_or_default() }
                 }
-                ParseMode::Css => self.search_books_html(source, body, base_url, &rule, list_rule),
+                ParseMode::Css => {
+                    if strict {
+                        html::validate_list_selector(self.strip_mode_prefix(list_rule))?;
+                    }
+                    self.search_books_html(source, body, base_url, &rule, list_rule)
+                }
             };
 
             if results.is_empty()
@@ -172,16 +182,16 @@ impl RuleEngine {
             let mode = self.detect_mode(list_rule, body);
             let mut results = match mode {
                 ParseMode::JsonPath => {
-                    self.search_books_json(source, body, base_url, &rule, list_rule).unwrap_or_default()
+                    self.search_books_json(source, body, base_url, &rule, list_rule, false)
+                        .unwrap_or_default()
                 }
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
                 }
                 ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule)
                     .unwrap_or_default(),
-                ParseMode::Regex => {
-                    self.search_books_regex(source, body, base_url, &rule, list_rule)
-                }
+                ParseMode::Regex => self.search_books_regex(source, body, base_url, &rule, list_rule)
+                    .unwrap_or_default(),
                 ParseMode::Css => self.search_books_html(source, body, base_url, &rule, list_rule),
             };
             if reverse {
@@ -530,15 +540,12 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
-    ) -> Vec<SearchBook> {
+    ) -> anyhow::Result<Vec<SearchBook>> {
         let pattern = self
             .strip_mode_prefix(list_rule)
             .trim_start_matches(':')
             .trim();
-        let re = match regex::Regex::new(pattern) {
-            Ok(re) => re,
-            Err(_) => return vec![],
-        };
+        let re = regex::Regex::new(pattern)?;
 
         let mut out = Vec::new();
         for captures in re.captures_iter(body) {
@@ -571,7 +578,7 @@ impl RuleEngine {
                 book_request_id: None,
             });
         }
-        out
+        Ok(out)
     }
 
     fn parse_chapter_list_js(
@@ -851,9 +858,11 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
+        require_document: bool,
     ) -> anyhow::Result<Vec<SearchBook>> {
         let v: Value = match serde_json::from_str(body) {
             Ok(v) => v,
+            Err(_) if require_document => return Err(WorkspaceJsonUnavailable.into()),
             Err(_) => return Ok(vec![]),
         };
         let items = jsonpath::jsonpath_query(&v, self.strip_mode_prefix(list_rule));

@@ -37,7 +37,7 @@ export interface WorkspaceProbe {
 }
 
 export type WorkspaceOutcome =
-  | { status: 'search'; count: number; title: string | null }
+  | { status: 'search'; count: number; title: string | null; bookUrl: string | null }
   | { status: 'chapter'; title: string; preview: string }
 
 export function getWorkspaceVerificationStatus(bookSourceUrl: string, signal: AbortSignal) {

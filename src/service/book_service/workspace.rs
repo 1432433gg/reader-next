@@ -5,6 +5,8 @@ use crate::crawler::{
 };
 use crate::error::error::AppError;
 use crate::model::book_source::BookSource;
+use crate::parser::rule_engine::WorkspaceJsonUnavailable;
+use crate::util::text::split_url_options;
 use anyhow::{anyhow, ensure};
 use axum::response::sse::Event;
 use scraper::{ElementRef, Html, Selector};
@@ -14,8 +16,16 @@ use tokio::{sync::mpsc, time::Duration};
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum WorkspaceOutcome {
-    Search { count: usize, title: Option<String> },
-    Chapter { title: String, preview: String },
+    Search {
+        count: usize,
+        title: Option<String>,
+        #[serde(rename = "bookUrl")]
+        book_url: Option<String>,
+    },
+    Chapter {
+        title: String,
+        preview: String,
+    },
 }
 
 struct WorkspaceProbe<'a> {
@@ -74,7 +84,13 @@ impl WorkspaceProbe<'_> {
             .read(search_rule, keyword, "search", |page| {
                 let mut books = parser
                     .try_workspace_search_books(self.source, &page.body, &page.url)
-                    .map_err(|_| anyhow!("书源搜索规则解析失败"))?;
+                    .map_err(|error| {
+                        if error.is::<WorkspaceJsonUnavailable>() {
+                            anyhow!("工作区未取得书源规则所需的有效 JSON 响应")
+                        } else {
+                            anyhow!("书源搜索规则解析失败")
+                        }
+                    })?;
                 books.retain(|book| {
                     !book.name.trim().is_empty() && !book.book_url.trim().is_empty()
                 });
@@ -83,11 +99,11 @@ impl WorkspaceProbe<'_> {
             })
             .await?;
         let Some(index) = chapter else {
+            let first = books.first();
             return Ok(WorkspaceOutcome::Search {
                 count: books.len(),
-                title: books
-                    .first()
-                    .map(|book| book.name.chars().take(160).collect()),
+                title: first.map(|book| book.name.chars().take(160).collect()),
+                book_url: first.and_then(|book| reportable_book_url(&book.book_url)),
             });
         };
         let book = books.first().ok_or_else(|| {
@@ -206,13 +222,18 @@ impl WorkspaceProbe<'_> {
                 self.source,
                 stage,
                 self.events.clone(),
-                |page| {
+                |mut page| {
                     ensure!(
                         page.is_successful,
                         "站点拒绝或未完成{}请求（HTTP {}）",
                         stage_label(stage),
                         page.status
                     );
+                    // Chromium presents a JSON response inside its built-in document viewer.
+                    if let Some(json) = browser_json(&page.body) {
+                        page.body = json;
+                        page.content_type = Some("application/json".to_owned());
+                    }
                     let page = evaluate_login_check_js(self.source, &page)
                         .map_err(|_| anyhow!("书源登录检查规则执行失败"))?
                         .unwrap_or(page);
@@ -232,6 +253,42 @@ impl WorkspaceProbe<'_> {
             .await
             .map_err(|error| AppError::Upstream(error.to_string()))
     }
+}
+
+fn reportable_book_url(rule: &str) -> Option<String> {
+    let (address, _) = split_url_options(rule);
+    let url = url::Url::parse(address).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+fn browser_json(body: &str) -> Option<String> {
+    let document = Html::parse_document(body);
+    let marker = Selector::parse("head > meta[name='color-scheme'][content='light dark']")
+        .expect("valid document selector");
+    document.select(&marker).next()?;
+    let selector = Selector::parse("body").expect("valid body selector");
+    let mut children = document.select(&selector).next()?.child_elements();
+    let pre = children.next()?;
+    if pre.value().name() != "pre" || pre.children().any(|node| !node.value().is_text()) {
+        return None;
+    }
+    let viewer = match children.next() {
+        Some(formatter) => {
+            formatter.value().name() == "div"
+                && formatter.attr("class") == Some("json-formatter-container")
+                && formatter.children().next().is_none()
+        }
+        None => pre.attr("style") == Some("word-wrap: break-word; white-space: pre-wrap;"),
+    };
+    if !viewer || children.next().is_some() {
+        return None;
+    }
+    let json = pre.text().collect::<String>();
+    serde_json::from_str::<serde::de::IgnoredAny>(&json).ok()?;
+    Some(json)
 }
 
 fn stage_label(stage: &str) -> &str {
@@ -283,6 +340,35 @@ mod tests {
     }
 
     #[test]
+    fn workspace_recovers_only_the_chromium_json_viewer_document() {
+        let wrapper = r#"<meta name="color-scheme" content="light dark"><body><pre>{"title":"A &amp; &lt;B&gt;"}</pre><div class="json-formatter-container"></div></body>"#;
+        assert_eq!(
+            browser_json(wrapper).as_deref(),
+            Some(r#"{"title":"A & <B>"}"#)
+        );
+        let plain = r#"<meta name="color-scheme" content="light dark"><body><pre style="word-wrap: break-word; white-space: pre-wrap;">[1,2]</pre></body>"#;
+        assert_eq!(browser_json(plain).as_deref(), Some("[1,2]"));
+        assert!(browser_json(r#"<main><pre>{"title":"A"}</pre></main>"#).is_none());
+        assert!(
+            browser_json(&wrapper.replace(r#"{"title":"A &amp; &lt;B&gt;"}"#, "{invalid"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn workspace_search_link_omits_request_options_and_credentials() {
+        assert_eq!(
+            reportable_book_url(
+                r#"https://book.example.test/read,{"method":"POST","body":"test"}"#
+            )
+            .as_deref(),
+            Some("https://book.example.test/read")
+        );
+        assert!(reportable_book_url("https://user:secret@book.example.test/read").is_none());
+        assert!(reportable_book_url("javascript:alert(0)").is_none());
+    }
+
+    #[test]
     fn workspace_reports_a_bad_javascript_rule_without_changing_ordinary_search() {
         let engine = RuleEngine::default();
         let source = BookSource {
@@ -299,6 +385,76 @@ mod tests {
             .is_err());
         assert!(engine
             .try_search_books(&source, body, url)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn workspace_search_distinguishes_rule_errors_and_absent_json_from_no_matches() {
+        let engine = RuleEngine::default();
+        let body = "<main>Readable page</main>";
+        let url = "https://book.example.test/list";
+        for rule in [
+            "@css:article[",
+            "@css:article@span[",
+            "@css:article||span[",
+            "@regex:[",
+        ] {
+            let source = BookSource {
+                rule_search: Some(SearchRule {
+                    book_list: Some(rule.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                engine
+                    .try_workspace_search_books(&source, body, url)
+                    .is_err(),
+                "{rule}"
+            );
+            assert!(
+                engine
+                    .try_search_books(&source, body, url)
+                    .unwrap()
+                    .is_empty(),
+                "{rule}"
+            );
+        }
+        for rule in [
+            "@css:article.missing[0]",
+            "@css:article||class.result",
+            "@regex:unmatched",
+        ] {
+            let source = BookSource {
+                rule_search: Some(SearchRule {
+                    book_list: Some(rule.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                engine
+                    .try_workspace_search_books(&source, body, url)
+                    .unwrap()
+                    .is_empty(),
+                "{rule}"
+            );
+        }
+
+        let source = BookSource {
+            rule_search: Some(SearchRule {
+                book_list: Some("@json:$.books[*]".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(engine
+            .try_workspace_search_books(&source, body, url)
+            .unwrap_err()
+            .is::<WorkspaceJsonUnavailable>());
+        assert!(engine
+            .try_workspace_search_books(&source, r#"{"books":[]}"#, url)
             .unwrap()
             .is_empty());
     }
