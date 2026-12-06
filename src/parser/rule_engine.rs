@@ -16,8 +16,12 @@ use sxd_xpath::{Context as XPathContext, Factory as XPathFactory, Value as XPath
 pub struct RuleEngine;
 
 #[derive(Debug, thiserror::Error)]
-#[error("workspace did not receive a valid JSON document")]
-pub(crate) struct WorkspaceJsonUnavailable;
+pub(crate) enum WorkspaceDocumentUnavailable {
+    #[error("workspace did not receive a valid JSON document")]
+    Json,
+    #[error("workspace did not receive a document usable by XPath")]
+    XPath,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum ParseMode {
@@ -126,8 +130,7 @@ impl RuleEngine {
                     self.search_books_json(source, body, base_url, &rule, list_rule, strict)?
                 }
                 ParseMode::XPath => {
-                    let books = self.search_books_xpath(source, body, base_url, &rule, list_rule);
-                    if strict { books? } else { books.unwrap_or_default() }
+                    self.search_books_xpath(source, body, base_url, &rule, list_rule, strict)?
                 }
                 ParseMode::Js => {
                     let books = self.search_books_js(source, body, base_url, &rule, list_rule);
@@ -186,7 +189,7 @@ impl RuleEngine {
                     self.search_books_json(source, body, base_url, &rule, list_rule, false)
                         .unwrap_or_default()
                 }
-                ParseMode::XPath => self.search_books_xpath(source, body, base_url, &rule, list_rule)
+                ParseMode::XPath => self.search_books_xpath(source, body, base_url, &rule, list_rule, false)
                     .unwrap_or_default(),
                 ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule)
                     .unwrap_or_default(),
@@ -806,14 +809,25 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
+        strict: bool,
     ) -> anyhow::Result<Vec<SearchBook>> {
-        let xpath = compile_xpath(self.strip_mode_prefix(list_rule))?;
+        let xpath = compile_xpath(self.strip_mode_prefix(list_rule));
+        let xpath = match xpath {
+            Err(_) if !strict => return Ok(Vec::new()),
+            other => other?,
+        };
         let package = match sxd_document::parser::parse(body) {
-            Ok(p) => p,
+            Ok(package) => package,
+            Err(_) if strict => html::xpath_document_from_rendered_html(body)
+                .ok_or(WorkspaceDocumentUnavailable::XPath)?,
             Err(_) => return Ok(Vec::new()),
         };
-        let document = package.as_document();
-        let items = evaluate_xpath_nodes(&xpath, sxd_xpath::nodeset::Node::Root(document.root()))?;
+        let root = package.as_document().root();
+        if strict && !root.children().iter().any(|child| child.element().is_some()) {
+            return Err(WorkspaceDocumentUnavailable::XPath.into());
+        }
+        let items = evaluate_xpath_nodes(&xpath, sxd_xpath::nodeset::Node::Root(root));
+        let items = if strict { items? } else { items.unwrap_or_default() };
         let mut out = Vec::with_capacity(items.len());
 
         for item in items {
@@ -860,7 +874,7 @@ impl RuleEngine {
     ) -> anyhow::Result<Vec<SearchBook>> {
         let v: Value = match serde_json::from_str(body) {
             Ok(v) => v,
-            Err(_) if strict => return Err(WorkspaceJsonUnavailable.into()),
+            Err(_) if strict => return Err(WorkspaceDocumentUnavailable::Json.into()),
             Err(_) => return Ok(vec![]),
         };
         let list_rule = self.strip_mode_prefix(list_rule);

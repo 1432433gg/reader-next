@@ -5,7 +5,7 @@ use crate::crawler::{
 };
 use crate::error::error::AppError;
 use crate::model::book_source::BookSource;
-use crate::parser::rule_engine::WorkspaceJsonUnavailable;
+use crate::parser::rule_engine::WorkspaceDocumentUnavailable;
 use crate::util::text::split_url_options;
 use anyhow::{anyhow, ensure};
 use axum::response::sse::Event;
@@ -85,10 +85,14 @@ impl WorkspaceProbe<'_> {
                 let mut books = parser
                     .try_workspace_search_books(self.source, &page.body, &page.url)
                     .map_err(|error| {
-                        if error.is::<WorkspaceJsonUnavailable>() {
-                            anyhow!("工作区未取得书源规则所需的有效 JSON 响应")
-                        } else {
-                            anyhow!("书源搜索规则解析失败")
+                        match error.downcast_ref::<WorkspaceDocumentUnavailable>() {
+                            Some(WorkspaceDocumentUnavailable::Json) => {
+                                anyhow!("工作区未取得书源规则所需的有效 JSON 响应")
+                            }
+                            Some(WorkspaceDocumentUnavailable::XPath) => {
+                                anyhow!("工作区未取得可供 XPath 解析的文档")
+                            }
+                            None => anyhow!("书源搜索规则解析失败"),
                         }
                     })?;
                 books.retain(|book| {
@@ -390,6 +394,51 @@ mod tests {
     }
 
     #[test]
+    fn workspace_xpath_search_reads_rendered_html_and_reports_unavailable_documents() {
+        let engine = RuleEngine::default();
+        let url = "https://book.example.test/search";
+        let mut source = BookSource {
+            rule_search: Some(SearchRule {
+                book_list: Some("@xpath://article".to_owned()),
+                name: Some("./a/text()".to_owned()),
+                book_url: Some("./a/@href".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let xml = r#"<html><head><title>Fixture</title><meta name="fixture" content="ok"/></head><body><article><a href="/book?a=1&amp;b=2">Book &amp; title</a></article></body></html>"#;
+        let rendered = r#"<!DOCTYPE html><html><head><title>Fixture</title><meta name="fixture" content="ok"></head><body><article><img src="/cover"><a href="/book?a=1&amp;b=2">Book &amp; title</a><br></article></body></html>"#;
+        for document in [xml, rendered] {
+            let books = engine
+                .try_workspace_search_books(&source, document, url)
+                .unwrap();
+            assert_eq!(books.len(), 1);
+            assert_eq!(books[0].name, "Book & title");
+            assert_eq!(books[0].book_url, "https://book.example.test/book?a=1&b=2");
+        }
+        assert_eq!(engine.try_search_books(&source, xml, url).unwrap().len(), 1);
+        assert!(engine
+            .try_search_books(&source, rendered, url)
+            .unwrap()
+            .is_empty());
+
+        source.rule_search.as_mut().unwrap().book_list = Some("@xpath://missing".to_owned());
+        assert!(engine
+            .try_workspace_search_books(&source, rendered, url)
+            .unwrap()
+            .is_empty());
+        for unusable in ["Plain output", r#"{"books":[]}"#, "<!-- missing root -->"] {
+            let error = engine
+                .try_workspace_search_books(&source, unusable, url)
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<WorkspaceDocumentUnavailable>(),
+                Some(WorkspaceDocumentUnavailable::XPath)
+            ));
+        }
+    }
+
+    #[test]
     fn workspace_search_distinguishes_malformed_paths_from_valid_empty_lists() {
         let engine = RuleEngine::default();
         let url = "https://book.example.test/search";
@@ -506,7 +555,8 @@ mod tests {
         assert!(engine
             .try_workspace_search_books(&source, body, url)
             .unwrap_err()
-            .is::<WorkspaceJsonUnavailable>());
+            .downcast_ref::<WorkspaceDocumentUnavailable>()
+            .is_some_and(|error| matches!(error, WorkspaceDocumentUnavailable::Json)));
         assert!(engine
             .try_workspace_search_books(&source, r#"{"books":[]}"#, url)
             .unwrap()

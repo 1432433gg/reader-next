@@ -755,6 +755,78 @@ pub fn select_text_list(doc: &Html, rule: &str) -> Vec<String> {
     results
 }
 
+pub(crate) fn xpath_document_from_rendered_html(body: &str) -> Option<sxd_document::Package> {
+    let body = body.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    // Chromium's capture is the HTML element's outerHTML, optionally preceded by a doctype.
+    // Leave other representations, such as postprocessed plain text and malformed XML, to the caller.
+    if !["<html", "<!doctype html"].iter().any(|prefix| {
+        body.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && body.as_bytes().get(prefix.len()).is_some_and(|byte| {
+                byte.is_ascii_whitespace() || *byte == b'>'
+            })
+    }) {
+        return None;
+    }
+
+    let html = Html::parse_document(body);
+    let package = sxd_document::Package::new();
+    let document = package.as_document();
+    let root = html.root_element();
+    let converted_root = copy_xpath_element(document, root.value());
+    for child in html.tree.root().children() {
+        match child.value() {
+            scraper::Node::Element(_) => document.root().append_child(converted_root),
+            scraper::Node::Comment(comment) => {
+                document.root().append_child(document.create_comment(comment));
+            }
+            _ => {}
+        }
+    }
+
+    let mut stack = vec![(root.children(), converted_root)];
+    while let Some((children, parent)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        match child.value() {
+            scraper::Node::Element(element) => {
+                let converted = copy_xpath_element(document, element);
+                parent.append_child(converted);
+                stack.push((child.children(), converted));
+            }
+            scraper::Node::Text(text) => parent.append_child(document.create_text(text)),
+            scraper::Node::Comment(comment) => parent.append_child(document.create_comment(comment)),
+            _ => {}
+        }
+    }
+    Some(package)
+}
+
+fn copy_xpath_element<'a>(
+    document: sxd_document::dom::Document<'a>,
+    element: &scraper::node::Element,
+) -> sxd_document::dom::Element<'a> {
+    // Existing HTML selectors use unqualified element names, for example //article.
+    let namespace = match element.name.ns.as_ref() {
+        "" | "http://www.w3.org/1999/xhtml" => None,
+        uri => Some(uri),
+    };
+    let name = sxd_document::QName::with_namespace_uri(namespace, element.name());
+    let output = document.create_element(name);
+    for (name, value) in &element.attrs {
+        let namespace = match name.ns.as_ref() {
+            "" => None,
+            "http://www.w3.org/2000/xmlns/" => continue,
+            uri => Some(uri),
+        };
+        let attribute = sxd_document::QName::with_namespace_uri(namespace, name.local.as_ref());
+        output.set_attribute_value(attribute, value);
+    }
+    output
+}
+
 /// XPath support using sxd-xpath
 pub fn select_xpath(html: &str, xpath: &str) -> Vec<String> {
     let package = match sxd_document::parser::parse(html) {
