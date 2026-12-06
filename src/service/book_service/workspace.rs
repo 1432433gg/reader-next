@@ -400,7 +400,7 @@ mod tests {
         let mut source = BookSource {
             rule_search: Some(SearchRule {
                 book_list: Some("@xpath://article".to_owned()),
-                name: Some("./a/text()".to_owned()),
+                name: Some("./a".to_owned()),
                 book_url: Some("./a/@href".to_owned()),
                 ..Default::default()
             }),
