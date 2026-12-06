@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.6
+
+- 书源工作区「验证调试」支持标准、JavaScript 和 WebView 书源。完成站点交互后，可继续测试搜索或章节。
+- JSON 和 XPath 搜索按原书源规则显示书名和链接。分别提示无效规则、无法解析的文档、空白页面和超时，并保留正常的零结果表现。
+- 稳定镜像为 `ghcr.io/1432433gg/reader-next:1.2.6`，同步更新 `latest`。配对使用 WebView Next 1.1.2。回滚可使用 Reader Next 1.2.5 和 WebView Next 1.1.1。
+
 ## 1.2.5
 
 - 搭配 WebView Next 1.1.1 后，动态书源的搜索页可以在渲染时限内等到延迟出现的书目。

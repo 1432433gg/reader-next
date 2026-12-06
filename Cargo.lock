@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "reader-next"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "aes",
  "anyhow",
