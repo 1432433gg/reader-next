@@ -24,6 +24,9 @@ struct ActiveSession {
     operation: Uuid,
     remote: Uuid,
     cancelled: watch::Sender<bool>,
+    resume: mpsc::Sender<()>,
+    source: Arc<BookSource>,
+    scope: SourceScope,
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +50,7 @@ pub struct SessionAction {
 enum Action {
     Frame,
     Input { input: Value },
+    Continue,
     Cancel,
 }
 
@@ -93,19 +97,13 @@ impl Drop for WorkspaceRun {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceOutcome {
-    Passed,
-    Unnecessary,
-}
-
 struct PendingRender {
     guard: PendingGuard,
     origin: String,
     operation: Uuid,
     events: mpsc::Sender<Event>,
     cancelled: watch::Receiver<bool>,
+    resume: mpsc::Receiver<()>,
 }
 
 impl RemoteWebView {
@@ -116,20 +114,21 @@ impl RemoteWebView {
         Ok(WorkspaceRun { running, user: user.to_owned() })
     }
 
-    pub(crate) async fn verify_workspace(
+    pub(crate) async fn verify_workspace<T>(
         &self,
         request: &RequestSpec,
         user: &str,
         source: &BookSource,
+        stage: &'static str,
         events: mpsc::Sender<Event>,
-        validate: impl FnOnce(FetchResponse) -> anyhow::Result<()>,
-    ) -> anyhow::Result<WorkspaceOutcome> {
+        validate: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<T> {
         ensure!(!events.is_closed(), "已取消书源验证");
         let scope = self.saved_scope(user, source).await?.ok_or_else(|| anyhow!("书源已修改，请保存后重新验证"))?;
         match self.begin_workspace(request, &scope).await? {
             RenderOutcome::Ready(document) => {
-                validate(document)?;
-                Ok(WorkspaceOutcome::Unnecessary)
+                ensure!(self.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
+                validate(document).map(|(output, _)| output)
             }
             RenderOutcome::Verification(session) => {
                 let id = Uuid::new_v4();
@@ -137,15 +136,19 @@ impl RemoteWebView {
                 let remote = Uuid::parse_str(&session.session_id)
                     .map_err(|_| anyhow!("WebView returned an invalid verification handle"))?;
                 let (cancel, cancelled) = watch::channel(false);
+                let (send_resume, resume) = mpsc::channel(1);
                 self.verification.sessions.lock().unwrap().insert(id, ActiveSession {
                     user: user.to_owned(),
                     operation,
                     remote,
                     cancelled: cancel,
+                    resume: send_resume,
+                    source: Arc::new(source.clone()),
+                    scope: scope.clone(),
                 });
                 let guard = PendingGuard { id, remote, renderer: self.clone() };
-                PendingRender { guard, origin: session.origin, operation, events, cancelled }
-                    .complete(user, source, scope, validate).await
+                PendingRender { guard, origin: session.origin, operation, events, cancelled, resume }
+                    .complete(user, source, stage, scope, validate).await
             }
         }
     }
@@ -158,10 +161,20 @@ impl RemoteWebView {
             sessions.get(&id).filter(|s| s.user == user && s.operation == operation).cloned()
         };
         let Some(session) = find() else { return Ok(SessionReply::Closed) };
+        if matches!(request.action, Action::Cancel)
+            || self.saved_scope(user, &session.source).await? != Some(session.scope)
+        {
+            session.cancelled.send_replace(true);
+            return Ok(SessionReply::Closed);
+        }
         let (operation, input) = match request.action {
-            Action::Cancel => {
-                session.cancelled.send_replace(true);
-                return Ok(SessionReply::Closed);
+            Action::Cancel => return Ok(SessionReply::Closed),
+            Action::Continue => {
+                return Ok(if session.resume.try_send(()).is_ok() {
+                    SessionReply::Accepted
+                } else {
+                    SessionReply::Busy
+                });
             }
             Action::Frame => ("frame", None),
             Action::Input { ref input } => ("input", Some(input)),
@@ -185,30 +198,38 @@ impl RemoteWebView {
 }
 
 impl PendingRender {
-    async fn complete(
+    async fn complete<T>(
         mut self,
         user: &str,
         source: &BookSource,
+        stage: &'static str,
         scope: SourceScope,
-        validate: impl FnOnce(FetchResponse) -> anyhow::Result<()>,
-    ) -> anyhow::Result<WorkspaceOutcome> {
+        validate: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<T> {
         let id = self.guard.id;
         let events = &self.events;
         let request = Event::default().event("verification").data(json!({
             "id": id.to_string(), "operation": self.operation.to_string(),
-            "origin": self.origin, "source": source.book_source_name,
+            "origin": self.origin, "source": source.book_source_name, "stage": stage,
         }).to_string());
         events.send(request).await.map_err(|_| anyhow!("已取消书源验证"))?;
         let wait = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let response = self.guard.renderer.verification_request(self.guard.remote, "result", None).await?;
-                match response.status() {
-                    StatusCode::ACCEPTED | StatusCode::CONFLICT => continue,
-                    StatusCode::GONE => bail!("书源验证已过期"),
-                    _ => return RemoteWebView::read_document(response, None).await,
+            while self.resume.recv().await.is_some() {
+                loop {
+                    let response = self.guard.renderer.verification_request(self.guard.remote, "result", None).await?;
+                    match response.status() {
+                        StatusCode::CONFLICT => tokio::time::sleep(Duration::from_millis(80)).await,
+                        StatusCode::ACCEPTED => {
+                            let event = Event::default().event("verification_pending").data(id.to_string());
+                            events.send(event).await.map_err(|_| anyhow!("已取消书源验证"))?;
+                            break;
+                        }
+                        StatusCode::GONE => bail!("书源验证已过期"),
+                        _ => return RemoteWebView::read_document(response, None).await,
+                    }
                 }
             }
+            bail!("已取消书源验证")
         };
         let document = tokio::select! {
             biased;
@@ -218,11 +239,14 @@ impl PendingRender {
                 settled.unwrap_or_else(|_| Err(anyhow!("书源验证已过期")))
             }
         }?;
-        validate(document)?;
+        let (result, retain) = validate(document)?;
         ensure!(self.guard.renderer.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
         ensure!(!events.is_closed() && !*self.cancelled.borrow(), "已取消书源验证");
-        let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
-        ensure!(response.status().is_success(), "无法保留已验证的站点会话");
-        Ok(WorkspaceOutcome::Passed)
+        if retain {
+            let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
+            ensure!(response.status().is_success(), "无法保留已验证的站点会话");
+        }
+        let _ = events.send(Event::default().event("verification_resolved").data(id.to_string())).await;
+        Ok(result)
     }
 }

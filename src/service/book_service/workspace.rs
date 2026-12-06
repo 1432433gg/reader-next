@@ -1,0 +1,305 @@
+use super::{analyze_url, evaluate_login_check_js, BookService};
+use crate::crawler::{
+    fetcher::{FetchResponse, HttpMethod},
+    remote_webview::RemoteWebView,
+};
+use crate::error::error::AppError;
+use crate::model::book_source::BookSource;
+use anyhow::{anyhow, ensure};
+use axum::response::sse::Event;
+use scraper::{ElementRef, Html, Selector};
+use serde::Serialize;
+use tokio::{sync::mpsc, time::Duration};
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum WorkspaceOutcome {
+    Search { count: usize, title: Option<String> },
+    Chapter { title: String, preview: String },
+}
+
+struct WorkspaceProbe<'a> {
+    service: &'a BookService,
+    renderer: &'a RemoteWebView,
+    user: &'a str,
+    source: &'a BookSource,
+    events: &'a mpsc::Sender<Event>,
+}
+
+impl BookService {
+    pub(crate) async fn verify_source_in_workspace(
+        &self,
+        user: &str,
+        source: &BookSource,
+        keyword: &str,
+        chapter: Option<usize>,
+        events: mpsc::Sender<Event>,
+    ) -> Result<WorkspaceOutcome, AppError> {
+        if chapter == Some(0) {
+            return Err(AppError::BadRequest("章节序号从 1 开始".into()));
+        }
+        let renderer = self.remote_webview.as_ref().ok_or_else(|| {
+            AppError::BadRequest("未配置 WebView 服务，无法打开验证浏览器".into())
+        })?;
+        let _run = renderer
+            .reserve_workspace(user)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+        let probe = WorkspaceProbe {
+            service: self,
+            renderer,
+            user,
+            source,
+            events: &events,
+        };
+        tokio::time::timeout(Duration::from_secs(300), probe.run(keyword, chapter))
+            .await
+            .unwrap_or_else(|_| Err(AppError::Upstream("书源验证已过期".into())))
+    }
+}
+
+impl WorkspaceProbe<'_> {
+    async fn run(
+        &self,
+        keyword: &str,
+        chapter: Option<usize>,
+    ) -> Result<WorkspaceOutcome, AppError> {
+        let search_rule = self
+            .source
+            .search_url
+            .as_deref()
+            .filter(|rule| !rule.trim().is_empty())
+            .ok_or_else(|| AppError::BadRequest("当前书源没有搜索地址规则".into()))?;
+        let parser = &self.service.parser;
+        let books = self
+            .read(search_rule, keyword, "search", |page| {
+                let mut books = parser
+                    .try_workspace_search_books(self.source, &page.body, &page.url)
+                    .map_err(|_| anyhow!("书源搜索规则解析失败"))?;
+                books.retain(|book| {
+                    !book.name.trim().is_empty() && !book.book_url.trim().is_empty()
+                });
+                let retain = !books.is_empty();
+                Ok((books, retain))
+            })
+            .await?;
+        let Some(index) = chapter else {
+            return Ok(WorkspaceOutcome::Search {
+                count: books.len(),
+                title: books
+                    .first()
+                    .map(|book| book.name.chars().take(160).collect()),
+            });
+        };
+        let book = books.first().ok_or_else(|| {
+            AppError::BadRequest("前置搜索未匹配到书籍，请换一个测试关键词".into())
+        })?;
+        let (catalog_url, mut embedded_catalog) = self
+            .read(&book.book_url, "", "detail", |page| {
+                let info = parser.book_info(self.source, &page.body, &page.url, &book.book_url);
+                let toc = info.toc_url.filter(|url| !url.trim().is_empty());
+                if let Some(toc) = toc.filter(|url| url != &book.book_url) {
+                    return Ok(((toc, None), true));
+                }
+                let (chapters, next) = parser.chapter_list(self.source, &page.body, &page.url);
+                ensure!(
+                    !chapters.is_empty() || !next.is_empty(),
+                    "书源详情和目录规则未匹配到章节入口"
+                );
+                Ok(((book.book_url.clone(), Some((chapters, next))), true))
+            })
+            .await?;
+        let (chapters, _) = self
+            .service
+            .read_catalog_pages(&catalog_url, |url| {
+                let cached = embedded_catalog.take();
+                async move {
+                    if let Some(catalog) = cached {
+                        return Ok(catalog);
+                    }
+                    self.read(&url, "", "catalog", |page| {
+                        let (chapters, next) =
+                            parser.chapter_list(self.source, &page.body, &page.url);
+                        ensure!(
+                            !chapters.is_empty() || !next.is_empty(),
+                            "书源目录规则未匹配到章节"
+                        );
+                        Ok(((chapters, next), true))
+                    })
+                    .await
+                }
+            })
+            .await?;
+        let chapter = chapters
+            .get(index - 1)
+            .ok_or_else(|| AppError::BadRequest("目录中没有该序号的章节".into()))?;
+        self.read(&chapter.url, "", "chapter", |page| {
+            let content = parser
+                .try_content(self.source, &page.body, &page.url)
+                .map_err(|_| anyhow!("书源正文规则解析失败"))?;
+            let fragment = Html::parse_fragment(&content);
+            let mut snippets = readable_text(&fragment);
+            let text: String = snippets
+                .by_ref()
+                .flat_map(|text| text.chars().chain([' ']))
+                .take(180)
+                .collect();
+            let image = Selector::parse("img[src]").expect("valid image selector");
+            ensure!(
+                !text.is_empty() || fragment.select(&image).next().is_some(),
+                "书源正文规则未匹配到可读内容"
+            );
+            Ok((
+                WorkspaceOutcome::Chapter {
+                    title: chapter.title.chars().take(160).collect(),
+                    preview: if text.is_empty() {
+                        "已读取图片正文".to_owned()
+                    } else {
+                        text.trim_end().to_owned()
+                    },
+                },
+                true,
+            ))
+        })
+        .await
+    }
+
+    async fn read<T>(
+        &self,
+        rule: &str,
+        keyword: &str,
+        stage: &'static str,
+        parse: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
+    ) -> Result<T, AppError> {
+        let mut spec = analyze_url(rule, keyword, 1, &self.source.book_source_url, self.source)
+            .map_err(|_| AppError::BadRequest("书源请求规则解析失败".into()))?;
+        if spec.proxy.is_some()
+            || spec.server_id.is_some()
+            || spec.response_type.is_some()
+            || spec
+                .charset
+                .as_ref()
+                .is_some_and(|value| !value.eq_ignore_ascii_case("utf-8"))
+            || (spec.method == HttpMethod::GET && spec.body.is_some())
+        {
+            return Err(AppError::BadRequest(
+                "验证浏览器无法保留该请求的代理、编码、返回类型或请求体设置".into(),
+            ));
+        }
+        // An HTTP source's remembered login cookie is available only to its own origin here.
+        let source_origin = url::Url::parse(&self.source.book_source_url)
+            .ok()
+            .map(|url| url.origin());
+        let target_origin = url::Url::parse(&spec.url).ok().map(|url| url.origin());
+        if source_origin.is_some() && source_origin == target_origin {
+            self.service
+                .apply_source_cookie(self.user, self.source, &mut spec)
+                .await;
+        }
+        if !spec.web_view {
+            spec.web_js = None;
+            spec.web_view_delay_time = 0;
+        }
+        self.renderer
+            .verify_workspace(
+                &spec,
+                self.user,
+                self.source,
+                stage,
+                self.events.clone(),
+                |page| {
+                    ensure!(
+                        page.is_successful,
+                        "站点拒绝或未完成{}请求（HTTP {}）",
+                        stage_label(stage),
+                        page.status
+                    );
+                    let page = evaluate_login_check_js(self.source, &page)
+                        .map_err(|_| anyhow!("书源登录检查规则执行失败"))?
+                        .unwrap_or(page);
+                    ensure!(
+                        page.is_successful,
+                        "{}未通过书源登录检查",
+                        stage_label(stage)
+                    );
+                    ensure!(
+                        readable_page(&page.body),
+                        "站点为{}返回了空白页面",
+                        stage_label(stage)
+                    );
+                    parse(page)
+                },
+            )
+            .await
+            .map_err(|error| AppError::Upstream(error.to_string()))
+    }
+}
+
+fn stage_label(stage: &str) -> &str {
+    match stage {
+        "search" => "搜索",
+        "detail" => "书籍详情",
+        "catalog" => "目录",
+        "chapter" => "章节正文",
+        _ => "书源",
+    }
+}
+
+fn readable_text(document: &Html) -> impl Iterator<Item = &str> {
+    document.tree.root().descendants().filter_map(|node| {
+        let text = node.value().as_text()?.trim();
+        let hidden = node
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(|element| {
+                matches!(
+                    element.value().name(),
+                    "head" | "script" | "style" | "noscript" | "template"
+                )
+            });
+        (!hidden && !text.is_empty()).then_some(text)
+    })
+}
+
+fn readable_page(body: &str) -> bool {
+    let document = Html::parse_document(body);
+    let media = Selector::parse("img[src], video[src], audio[src]").expect("valid media selector");
+    let has_text = readable_text(&document).next().is_some();
+    has_text || document.select(&media).next().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::rule::SearchRule, parser::rule_engine::RuleEngine};
+
+    #[test]
+    fn script_only_and_empty_pages_are_distinct_from_readable_pages() {
+        assert!(!readable_page(
+            "<head><title>Site</title></head><script>doWork()</script>"
+        ));
+        assert!(!readable_page("<main>  </main>"));
+        assert!(readable_page("<main>No results found</main>"));
+        assert!(readable_page("<main><img src='/page.png'></main>"));
+    }
+
+    #[test]
+    fn workspace_reports_a_bad_javascript_rule_without_changing_ordinary_search() {
+        let engine = RuleEngine::default();
+        let source = BookSource {
+            rule_search: Some(SearchRule {
+                book_list: Some("@js:throw new Error('bad list rule')".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = "<main>Readable page</main>";
+        let url = "https://book.example.test/list";
+        assert!(engine
+            .try_workspace_search_books(&source, body, url)
+            .is_err());
+        assert!(engine
+            .try_search_books(&source, body, url)
+            .unwrap()
+            .is_empty());
+    }
+}

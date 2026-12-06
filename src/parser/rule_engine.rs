@@ -94,6 +94,25 @@ impl RuleEngine {
         body: &str,
         base_url: &str,
     ) -> anyhow::Result<Vec<SearchBook>> {
+        self.parse_search(source, body, base_url, false)
+    }
+
+    pub(crate) fn try_workspace_search_books(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+    ) -> anyhow::Result<Vec<SearchBook>> {
+        self.parse_search(source, body, base_url, true)
+    }
+
+    fn parse_search(
+        &self,
+        source: &BookSource,
+        body: &str,
+        base_url: &str,
+        strict: bool,
+    ) -> anyhow::Result<Vec<SearchBook>> {
         with_book_source(source, || {
             let rule = source.rule_search.clone().unwrap_or_default();
             let (list_rule, reverse) = normalize_list_rule(rule.book_list.as_deref().unwrap_or(""));
@@ -105,7 +124,10 @@ impl RuleEngine {
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
                 }
-                ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule),
+                ParseMode::Js => {
+                    let books = self.search_books_js(source, body, base_url, &rule, list_rule);
+                    if strict { books? } else { books.unwrap_or_default() }
+                }
                 ParseMode::Regex => {
                     self.search_books_regex(source, body, base_url, &rule, list_rule)
                 }
@@ -155,7 +177,8 @@ impl RuleEngine {
                 ParseMode::XPath => {
                     self.search_books_xpath(source, body, base_url, &rule, list_rule)
                 }
-                ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule),
+                ParseMode::Js => self.search_books_js(source, body, base_url, &rule, list_rule)
+                    .unwrap_or_default(),
                 ParseMode::Regex => {
                     self.search_books_regex(source, body, base_url, &rule, list_rule)
                 }
@@ -419,11 +442,8 @@ impl RuleEngine {
         base_url: &str,
         rule: &SearchRule,
         list_rule: &str,
-    ) -> Vec<SearchBook> {
-        let output = match eval_js(self.strip_mode_prefix(list_rule), body, base_url) {
-            Ok(result) => result,
-            Err(_) => return vec![],
-        };
+    ) -> anyhow::Result<Vec<SearchBook>> {
+        let output = eval_js(self.strip_mode_prefix(list_rule), body, base_url)?;
 
         if let Some(items) = parse_js_output_items(&output) {
             let mut out = Vec::with_capacity(items.len());
@@ -432,13 +452,13 @@ impl RuleEngine {
                     out.push(book);
                 }
             }
-            return out;
+            return Ok(out);
         }
 
         let doc = html::parse_document(&output);
         let sel = match scraper::Selector::parse("body > *") {
             Ok(sel) => sel,
-            Err(_) => return vec![],
+            Err(_) => return Ok(Vec::new()),
         };
         let mut out = Vec::new();
         for el in doc.select(&sel) {
@@ -500,7 +520,7 @@ impl RuleEngine {
                 book_request_id: None,
             });
         }
-        out
+        Ok(out)
     }
 
     fn search_books_regex(

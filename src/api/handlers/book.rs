@@ -2478,9 +2478,7 @@ pub async fn search_book_multi_sse(
                         last_idx = cur_idx;
                         if let AppError::Upstream(message) = &e {
                             if message.starts_with("站点") || message.starts_with("WebView") {
-                                let label = if message == "站点要求验证" {
-                                    "站点要求验证，请在书源工作区打开验证调试"
-                                } else if matches!(
+                                let label = if matches!(
                                     message.as_str(),
                                     WEBVIEW_EMPTY_DOCUMENT | WEBVIEW_DOCUMENT_FAILED | WEBVIEW_RENDER_TIMEOUT
                                 ) {

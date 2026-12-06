@@ -26,16 +26,19 @@
       <button type="button" aria-label="切换站点内的焦点" @click="act({ kind: 'key', key: 'Tab' })">Tab</button>
     </form>
     <p v-if="problem && image" role="status">{{ problem }}</p>
-    <p v-else-if="image" role="status">验证通过后返回书源工作区</p>
-    <button class="cancel" type="button" @click="cancel">取消验证</button>
+    <p v-else-if="image" role="status">{{ completing ? '正在读取页面…' : stageHint }}</p>
+    <div class="verification-actions">
+      <button type="button" @click="cancel">取消验证</button>
+      <button type="button" :disabled="!image || completing" @click="proceed">{{ stageAction }}</button>
+    </div>
   </dialog>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { verificationAction, type VerificationInput, type VerificationRequest } from '../api/verification'
 
-const props = defineProps<{ request: VerificationRequest }>()
+const props = defineProps<{ request: VerificationRequest; pendingAttempt: number }>()
 const emit = defineEmits<{ cancel: [id: string] }>()
 const titleId = `verification-title-${props.request.id}`
 const dialog = ref<HTMLDialogElement | null>(null)
@@ -44,6 +47,14 @@ const origin = ref(props.request.origin)
 const image = ref('')
 const typed = ref('')
 const problem = ref('')
+const completing = ref(false)
+const stageAction = {
+  search: '继续搜索',
+  detail: '继续读取详情',
+  catalog: '继续读取目录',
+  chapter: '继续读取章节',
+}[props.request.stage]
+const stageHint = '完成页面上的站点验证后，选择「' + stageAction + '」。'
 const keys = new Set(['Enter', 'Backspace', 'Delete', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageDown', 'PageUp'])
 let controller: AbortController | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -72,7 +83,6 @@ async function frame(request: AbortController) {
         if (reply.status === 'frame') {
           origin.value = reply.origin
           image.value = `data:image/jpeg;base64,${reply.jpeg}`
-          problem.value = ''
         }
       } finally {
         busy = false
@@ -104,7 +114,7 @@ async function cancel() {
 
 async function act(input: VerificationInput) {
   const current = controller
-  if (!current || !image.value || waitingInputs >= 12) return
+  if (!current || !image.value || completing.value || waitingInputs >= 12) return
   const inputOrigin = origin.value
   waitingInputs++
   while (busy && !current.signal.aborted) {
@@ -117,6 +127,7 @@ async function act(input: VerificationInput) {
     const reply = await verificationAction(props.request, 'input', { ...input, origin: inputOrigin }, current.signal)
     if (reply.status === 'closed') problem.value = '验证已结束'
     if (reply.status === 'busy') problem.value = '页面正在更新，请重试输入'
+    if (reply.status === 'accepted') problem.value = ''
     return reply.status === 'accepted'
   } catch {
     if (!current.signal.aborted) problem.value = '输入暂未送达，请重试'
@@ -174,6 +185,33 @@ async function sendText() {
   if (await act({ kind: 'text', text: typed.value })) typed.value = ''
 }
 
+async function proceed() {
+  const current = controller
+  if (!current || !image.value || completing.value) return
+  problem.value = ''
+  completing.value = true
+  while ((busy || waitingInputs > 0) && !current.signal.aborted) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  if (current.signal.aborted) return
+  try {
+    const reply = await verificationAction(props.request, 'continue', undefined, current.signal)
+    if (current.signal.aborted || reply.status === 'accepted') return
+    completing.value = false
+    problem.value = reply.status === 'closed' ? '验证已结束' : '页面正在更新，请重试'
+  } catch {
+    if (!current.signal.aborted) {
+      completing.value = false
+      problem.value = '继续请求暂未送达，请重试'
+    }
+  }
+}
+
+watch(() => props.pendingAttempt, () => {
+  completing.value = false
+  problem.value = '站点仍要求验证，请完成页面上的操作后重试'
+})
+
 onMounted(open)
 onBeforeUnmount(stop)
 </script>
@@ -191,6 +229,8 @@ button { min-height: 44px; padding: .4rem .8rem; background: transparent; color:
 .verification-viewport img { display: block; width: 100%; height: 100%; border-radius: .55rem; }
 .verification-input { display: flex; align-items: center; gap: .25rem; }
 .verification-input input { flex: 1; min-width: 0; min-height: 40px; border: 1px solid var(--border-color, #aaa); padding: .4rem; border-radius: .6rem; color: inherit; background: transparent; font-size: 16px; }
-.cancel { width: 100%; }
+.verification-actions { display: flex; gap: .5rem; }
+.verification-actions button { flex: 1; }
+.verification-actions button:disabled { opacity: .55; cursor: default; }
 @media (max-width: 560px) { .verification-panel { margin: auto auto 0; border-radius: 1.1rem 1.1rem 0 0; } }
 </style>

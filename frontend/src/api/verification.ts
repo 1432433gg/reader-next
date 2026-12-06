@@ -7,6 +7,7 @@ export interface VerificationRequest {
   operation: string
   origin: string
   source: string
+  stage: 'search' | 'detail' | 'catalog' | 'chapter'
 }
 
 export type VerificationInput =
@@ -21,7 +22,7 @@ type Reply =
 
 export function verificationAction(
   { id, operation }: VerificationRequest,
-  action: 'frame' | 'cancel' | 'input',
+  action: 'frame' | 'cancel' | 'input' | 'continue',
   input?: VerificationInput & { origin: string },
   signal?: AbortSignal,
 ) {
@@ -35,7 +36,9 @@ export interface WorkspaceProbe {
   chapter?: number
 }
 
-export type WorkspaceOutcome = 'passed' | 'unnecessary'
+export type WorkspaceOutcome =
+  | { status: 'search'; count: number; title: string | null }
+  | { status: 'chapter'; title: string; preview: string }
 
 export function getWorkspaceVerificationStatus(bookSourceUrl: string, signal: AbortSignal) {
   return http.post<boolean>('/workspaceVerificationStatus', { bookSourceUrl }, { signal, timeout: 6500 })
@@ -54,6 +57,7 @@ export async function runWorkspaceVerification(
   probe: WorkspaceProbe,
   signal: AbortSignal,
   showPanel: (request: VerificationRequest) => void,
+  updatePanel: (id: string, pending: boolean) => void,
 ): Promise<WorkspaceOutcome> {
   const { accessToken, secureKey } = buildAuthHeaderValues(localStorage)
   const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'text/event-stream' })
@@ -83,9 +87,12 @@ export async function runWorkspaceVerification(
         const data = block.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
         if (!data) continue
         if (event === 'verification') showPanel(JSON.parse(data) as VerificationRequest)
+        if (event === 'verification_pending' || event === 'verification_resolved') {
+          updatePanel(data, event === 'verification_pending')
+        }
         if (event === 'workspace_result') {
           const result = JSON.parse(data) as ApiResponse<WorkspaceOutcome>
-          if (!result.isSuccess || (result.data !== 'passed' && result.data !== 'unnecessary')) {
+          if (!result.isSuccess || (result.data?.status !== 'search' && result.data?.status !== 'chapter')) {
             throw verificationError(result.errorMsg)
           }
           return result.data

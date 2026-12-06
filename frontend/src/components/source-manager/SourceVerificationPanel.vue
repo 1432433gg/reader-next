@@ -2,7 +2,7 @@
   <div class="source-verification">
     <p v-if="!canStart">请先保存当前书源的改动。</p>
     <template v-else>
-      <p role="status">{{ active ? '此书源的验证状态有效' : '此书源尚未验证或验证已过期' }}</p>
+      <p role="status">{{ active ? '此书源的浏览器验证会话有效' : '此书源尚未验证或验证已过期' }}</p>
       <form class="probe" @submit.prevent="start">
         <label>
           验证请求
@@ -23,18 +23,33 @@
         <button v-if="running && !pending" type="button" @click="cancel">取消验证</button>
       </form>
       <p v-if="message" role="status">{{ message }}</p>
+      <template v-if="result?.status === 'search'">
+        <p v-if="result.count" role="status">搜索完成，找到 {{ result.count }} 条结果。首条结果为《{{ result.title }}》。</p>
+        <p v-else role="status">站点返回了可读页面，当前规则未匹配到搜索结果。</p>
+      </template>
+      <div v-else-if="result?.status === 'chapter'" role="status">
+        <p>已读取章节《{{ result.title }}》</p>
+        <p>{{ result.preview }}</p>
+      </div>
     </template>
-    <WebViewVerification v-if="pending" :key="pending.id" :request="pending" @cancel="cancel" />
+    <WebViewVerification
+      v-if="pending"
+      :key="pending.id"
+      :request="pending"
+      :pending-attempt="pendingAttempt"
+      @cancel="cancel"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import WebViewVerification from '../WebViewVerification.vue'
 import {
   getWorkspaceVerificationStatus,
   runWorkspaceVerification,
   type VerificationRequest,
+  type WorkspaceOutcome,
 } from '../../api/verification'
 
 const props = defineProps<{ sourceUrl: string; canStart: boolean }>()
@@ -44,7 +59,9 @@ const chapter = ref(1)
 const active = ref(false)
 const running = ref(false)
 const message = ref('')
+const result = ref<WorkspaceOutcome | null>(null)
 const pending = ref<VerificationRequest | null>(null)
+const pendingAttempt = ref(0)
 let probe: AbortController | null = null
 let statusRequest: AbortController | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -59,7 +76,6 @@ async function refreshStatus() {
     const valid = await getWorkspaceVerificationStatus(props.sourceUrl, request.signal)
     if (!request.signal.aborted) {
       active.value = valid
-      if (!valid && message.value === '验证通过，可以搜索或阅读此书源') message.value = '验证已过期，请重新验证'
     }
   } catch (error) {
     if (!request.signal.aborted && !running.value && !message.value) {
@@ -76,16 +92,22 @@ async function start() {
   probe = request
   running.value = true
   message.value = ''
+  result.value = null
+  pendingAttempt.value = 0
   try {
     const outcome = await runWorkspaceVerification({
       bookSourceUrl: props.sourceUrl,
       keyword: keyword.value,
       ...(kind.value === 'chapter' && { chapter: chapter.value }),
-    }, request.signal, session => { if (!request.signal.aborted) pending.value = session })
-    if (!request.signal.aborted) {
-      message.value = outcome === 'passed' ? '验证通过，可以搜索或阅读此书源' : '当前请求无需验证'
-      if (outcome === 'passed') active.value = true
-    }
+    }, request.signal, session => {
+      if (!request.signal.aborted) pending.value = session
+    }, (id, stillPending) => {
+      if (!request.signal.aborted && pending.value?.id === id) {
+        if (stillPending) pendingAttempt.value++
+        else pending.value = null
+      }
+    })
+    if (!request.signal.aborted) result.value = outcome
   } catch (error) {
     if (!request.signal.aborted) message.value = error instanceof Error ? error.message : '书源验证失败'
   } finally {
@@ -98,15 +120,25 @@ async function start() {
   }
 }
 
-function cancel() {
+function stopProbe() {
   probe?.abort()
   probe = null
   pending.value = null
   running.value = false
+}
+
+function cancel() {
+  stopProbe()
   message.value = '已取消书源验证'
 }
 
-onMounted(() => void refreshStatus())
+watch(() => [props.sourceUrl, props.canStart], () => {
+  stopProbe()
+  active.value = false
+  message.value = ''
+  result.value = null
+  void refreshStatus()
+}, { immediate: true })
 onBeforeUnmount(() => {
   probe?.abort()
   statusRequest?.abort()

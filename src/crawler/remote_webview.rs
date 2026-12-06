@@ -18,6 +18,7 @@ use sqlx::SqlitePool;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
+pub(crate) const VERIFICATION_REQUIRED: &str = "站点要求验证，请在书源工作区打开验证调试";
 pub(crate) const WEBVIEW_EMPTY_DOCUMENT: &str = "WebView 收到空白页面，请稍后重试或在浏览器中检查书源页面";
 pub(crate) const WEBVIEW_DOCUMENT_FAILED: &str = "WebView 无法读取页面，请重试或检查 WebView 服务日志";
 pub(crate) const WEBVIEW_RENDER_TIMEOUT: &str = "WebView 等待页面加载超时，请稍后重试";
@@ -42,7 +43,7 @@ pub(super) enum RenderOutcome {
     Verification(RemoteSession),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SourceScope {
     user: String,
     source: String,
@@ -204,7 +205,8 @@ impl RemoteWebView {
         let request = scope.attach(self.private_request("/verification/start")?);
         let response = self.send_render(req, request).await?;
         match response.status() {
-            StatusCode::NOT_FOUND => anyhow::bail!("当前 WebView 服务不支持工作区验证"),
+            StatusCode::NOT_FOUND => anyhow::bail!("当前 WebView 服务不支持工作区验证，或验证密钥未配置一致"),
+            StatusCode::BAD_REQUEST => anyhow::bail!("浏览器无法按书源配置执行该请求"),
             StatusCode::CONFLICT => anyhow::bail!("已有书源验证正在进行"),
             StatusCode::SERVICE_UNAVAILABLE => anyhow::bail!("WebView 服务暂时繁忙或不可用"),
             _ => {}
@@ -250,7 +252,7 @@ impl RemoteWebView {
         let headers = response.headers();
         ensure!(
             !headers.get("x-webview-result").is_some_and(|v| v == "verification_required"),
-            "站点要求验证"
+            VERIFICATION_REQUIRED
         );
         let final_url = match headers.get("x-webview-final-url") {
             Some(value) => {

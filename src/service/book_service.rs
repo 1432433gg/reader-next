@@ -1,11 +1,13 @@
 use crate::crawler::{
     fetcher::{fetch, FetchResponse, RequestSpec, StrResponse},
     http_client::HttpClient,
-    remote_webview::{LinkRole, RemoteWebView},
+    remote_webview::{LinkRole, RemoteWebView, VERIFICATION_REQUIRED},
     url_analyzer::{analyze_url, webview_link, webview_link_identity},
 };
-use crate::crawler::webview_verification::{SessionAction, SessionReply, WorkspaceOutcome};
-use axum::response::sse::Event;
+use crate::crawler::webview_verification::{SessionAction, SessionReply};
+use std::future::Future;
+
+mod workspace;
 use crate::error::error::AppError;
 use crate::model::{
     book::Book,
@@ -152,54 +154,6 @@ impl BookService {
             .map_err(|_| AppError::Upstream("书源验证暂时不可用".into()))
     }
 
-    pub(crate) async fn verify_source_in_workspace(
-        &self,
-        user: &str,
-        source: &BookSource,
-        keyword: &str,
-        chapter: Option<usize>,
-        events: tokio::sync::mpsc::Sender<Event>,
-    ) -> Result<WorkspaceOutcome, AppError> {
-        let renderer = self.remote_webview.as_ref()
-            .ok_or_else(|| AppError::BadRequest("未配置 WebView 服务".into()))?;
-        let _run = renderer.reserve_workspace(user).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        let (rule, key) = if let Some(index) = chapter {
-            if index == 0 { return Err(AppError::BadRequest("章节序号从 1 开始".into())); }
-            let results = self.search_book(user, source, keyword, 1).await?;
-            let book = results.into_iter().find(|book| !book.book_url.trim().is_empty())
-                .ok_or_else(|| AppError::BadRequest("请使用能在当前书源搜到书籍的关键词".into()))?;
-            let (toc_url, toc_id) = self.resolve_toc_url(user, source, &book.book_url, book.book_request_id.as_deref()).await?;
-            let catalog = self.get_chapter_list_for_request(user, source, Some(&book.book_url), &toc_url, toc_id.as_deref(), false).await?;
-            let chapter = catalog.get(index - 1)
-                .ok_or_else(|| AppError::BadRequest("目录中没有该序号的章节".into()))?;
-            (self.link_for_request(user, source, LinkRole::Chapter, &chapter.url, chapter.chapter_request_id.as_deref()).await?, "")
-        } else {
-            let rule = source.search_url.clone()
-                .ok_or_else(|| AppError::BadRequest("当前书源没有搜索规则".into()))?;
-            (rule, keyword)
-        };
-        let mut request = analyze_url(&rule, key, 1, &source.book_source_url, source)?;
-        if !request.web_view {
-            return Err(AppError::BadRequest("所选请求未启用 WebView，请选择该书源使用 WebView 的搜索或章节".into()));
-        }
-        self.apply_source_cookie(user, source, &mut request).await;
-        renderer.verify_workspace(&request, user, source, events, |page| {
-            let page = apply_login_check_js(source, page);
-            anyhow::ensure!(page.is_successful, "站点返回 HTTP {}", page.status);
-            let usable = if chapter.is_some() {
-                let parsed = self.parser.try_content(source, &page.body, &page.url)?;
-                let contents = scraper::Html::parse_fragment(&parsed);
-                contents.root_element().text().any(|text| !text.trim().is_empty()) ||
-                    scraper::Selector::parse("img[src]").ok().is_some_and(|selector| contents.select(&selector).next().is_some())
-            } else {
-                self.parser.try_search_books(source, &page.body, &page.url)?
-                    .iter().any(|book| !book.name.trim().is_empty() && !book.book_url.trim().is_empty())
-            };
-            anyhow::ensure!(usable, "站点未返回可读取的结果，请检查书源规则和测试关键词");
-            Ok(())
-        }).await.map_err(|error| AppError::Upstream(error.to_string()))
-    }
-
     async fn fetch_with_rate(
         &self,
         user_ns: Option<&str>,
@@ -221,6 +175,11 @@ impl BookService {
         };
         self.finish_rate(source).await;
         let response = result?;
+        if user_ns.is_some() && response.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
+        }) {
+            return Err(AppError::Upstream(VERIFICATION_REQUIRED.to_owned()));
+        }
         let response = if user_ns.is_some() {
             apply_login_check_js(source, response)
         } else {
@@ -661,8 +620,12 @@ impl BookService {
             (owner, epoch)
         };
         let (chapters, _) = self
-            .get_chapter_list_with_pagination(user_ns, source, &request_url)
+            .read_catalog_pages(&request_url, |url| async move {
+                let page = self.fetch_source_url(user_ns, source, &url).await?;
+                Ok(self.parser.chapter_list(source, &page.body, &page.url))
+            })
             .await?;
+        let chapters = self.remember_chapter_links(user_ns, source, chapters).await?;
         if chapters.is_empty() {
             return Err(AppError::BadRequest(
                 "书源未返回目录，请重试或更换书源".to_string(),
@@ -680,22 +643,21 @@ impl BookService {
         Ok(chapters)
     }
 
-    async fn get_chapter_list_with_pagination(
+    async fn read_catalog_pages<F>(
         &self,
-        user_ns: &str,
-        source: &BookSource,
         toc_url: &str,
-    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+        mut load: impl FnMut(String) -> F,
+    ) -> Result<(Vec<BookChapter>, Vec<String>), AppError>
+    where
+        F: Future<Output = Result<(Vec<BookChapter>, Vec<String>), AppError>>,
+    {
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
         let mut seen_chapter_urls = std::collections::HashSet::new();
         let mut chapter_index = 0i32;
 
         // Fetch first page
-        let res = self
-            .fetch_source_url(user_ns, source, toc_url)
-            .await?;
-        let (chapters, next_urls) = self.parser.chapter_list(source, &res.body, &res.url);
+        let (chapters, next_urls) = load(toc_url.to_owned()).await?;
 
         visited_page_urls.insert(webview_link_identity(toc_url).to_string());
 
@@ -729,10 +691,7 @@ impl BookService {
                 }
                 visited_page_urls.insert(webview_link_identity(&url).to_owned());
 
-                let res = self
-                    .fetch_source_url(user_ns, source, &url)
-                    .await?;
-                let (chapters, _) = self.parser.chapter_list(source, &res.body, &res.url);
+                let (chapters, _) = load(url.to_owned()).await?;
 
                 for ch in chapters {
                     if seen_chapter_urls.contains(webview_link_identity(&ch.url)) {
@@ -757,10 +716,7 @@ impl BookService {
                 }
                 visited_page_urls.insert(webview_link_identity(&current_url).to_owned());
 
-                let res = self
-                    .fetch_source_url(user_ns, source, &current_url)
-                    .await?;
-                let (chapters, next_urls) = self.parser.chapter_list(source, &res.body, &res.url);
+                let (chapters, next_urls) = load(current_url.to_owned()).await?;
 
                 for ch in chapters {
                     if seen_chapter_urls.contains(webview_link_identity(&ch.url)) {
@@ -787,19 +743,28 @@ impl BookService {
             }
         }
 
+        Ok((all_chapters, visited_page_urls.into_iter().collect()))
+    }
+
+    async fn remember_chapter_links(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        mut chapters: Vec<BookChapter>,
+    ) -> Result<Vec<BookChapter>, AppError> {
         if let Some(webview) = &self.remote_webview {
-            let links: Vec<_> = all_chapters.iter().map(|chapter| chapter.url.as_str()).collect();
+            let links: Vec<_> = chapters.iter().map(|chapter| chapter.url.as_str()).collect();
             let ids = webview.remember_requests(
                 user_ns, &source.book_source_url, LinkRole::Chapter, &links,
             ).await?;
-            for (chapter, id) in all_chapters.iter_mut().zip(ids) {
+            for (chapter, id) in chapters.iter_mut().zip(ids) {
                 chapter.chapter_request_id = Some(id.unwrap_or_else(|| "http".to_owned()));
             }
         }
-        for chapter in &mut all_chapters {
+        for chapter in &mut chapters {
             strip_render_options(&mut chapter.url);
         }
-        Ok((all_chapters, visited_page_urls.into_iter().collect()))
+        Ok(chapters)
     }
 
     pub async fn get_content(
@@ -1612,12 +1577,22 @@ impl BookService {
 }
 
 fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> FetchResponse {
+    match evaluate_login_check_js(source, &res) {
+        Ok(replacement) => replacement.unwrap_or(res),
+        Err(err) => {
+            tracing::warn!("loginCheckJs failed for {}: {:?}", source.book_source_name, err);
+            res
+        }
+    }
+}
+
+fn evaluate_login_check_js(source: &BookSource, res: &FetchResponse) -> anyhow::Result<Option<FetchResponse>> {
     let Some(script) = source
         .login_check_js
         .as_deref()
         .filter(|script| !script.trim().is_empty())
     else {
-        return res;
+        return Ok(None);
     };
 
     with_book_source(source, || {
@@ -1627,27 +1602,15 @@ fn apply_login_check_js(source: &BookSource, res: FetchResponse) -> FetchRespons
             "result".to_string(),
             serde_json::to_value(&str_response).unwrap_or_else(|_| json!({})),
         );
-        match eval_js_with_bindings(script, &res.body, &res.url, &bindings) {
-            Ok(output) if !output.trim().is_empty() => {
-                if let Ok(next) = serde_json::from_str::<StrResponse>(&output) {
-                    FetchResponse::from(next)
-                } else {
-                    FetchResponse {
-                        body: output,
-                        ..res
-                    }
-                }
-            }
-            Ok(_) => res,
-            Err(err) => {
-                tracing::warn!(
-                    "loginCheckJs failed for {}: {:?}",
-                    source.book_source_name,
-                    err
-                );
-                res
-            }
+        let output = eval_js_with_bindings(script, &res.body, &res.url, &bindings)?;
+        if output.trim().is_empty() {
+            return Ok(None);
         }
+        let response = match serde_json::from_str::<StrResponse>(&output) {
+            Ok(result) => FetchResponse::from(result),
+            Err(_) => FetchResponse { body: output, ..res.clone() },
+        };
+        Ok(Some(response))
     })
 }
 
