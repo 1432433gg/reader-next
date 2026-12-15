@@ -428,6 +428,141 @@ async function startupCases(browser) {
 }
 
 
+
+// Measure actual glyphs, including continuation lines that have no paragraph indent.
+// A partial intersection with either fixed control is enough to fail the test.
+function measureReaderText() {
+  const box = r => [r.x, r.y, r.width, r.height].map(n => +n.toFixed(2))
+  const scroll = document.querySelector('.reader-scroll-container')
+  const clip = scroll.getBoundingClientRect()
+  const bars = ['.reader-sidebar', '.reader-toolbar'].map(s => document.querySelector(s)?.getBoundingClientRect())
+  const hits = { left: 0, right: 0 }
+  const examples = []
+  const lines = new Map()
+  const range = document.createRange()
+  const pages = [...document.querySelectorAll('.horizontal-page')]
+  const active = pages.find(p => Math.abs(p.getBoundingClientRect().left) < 1)
+  if (pages.length && !active) throw new Error('No horizontal page is aligned to the viewport')
+  const text = (active || scroll).querySelector('.chapter-text')
+  let measured = 0
+  for (const p of text.querySelectorAll('p')) {
+    const bounds = p.getBoundingClientRect()
+    if (bounds.bottom <= clip.top || bounds.top >= clip.bottom) continue
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) {
+      const n = walker.currentNode
+      for (let i = 0; i < n.length; i++) {
+        if (!n.data[i].trim()) continue
+        range.setStart(n, i)
+        range.setEnd(n, i + 1)
+        const r = range.getBoundingClientRect()
+        if (!r.width || !r.height || r.bottom <= clip.top || r.top >= clip.bottom) continue
+        measured++
+        const line = lines.get(r.top) || { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+        line.left = Math.min(r.left, line.left)
+        line.right = Math.max(r.right, line.right)
+        lines.set(r.top, line)
+        bars.forEach((bar, k) => {
+          if (!bar || r.left >= bar.right || r.right <= bar.left || r.top >= bar.bottom || r.bottom <= bar.top) return
+          const side = k ? 'right' : 'left'
+          hits[side]++
+          if (examples.length < 4) examples.push({ side, char: n.data[i], rect: box(r) })
+        })
+      }
+    }
+  }
+  const visible = [...lines.values()]
+  const overflow = pages.filter(p => {
+    const body = p.querySelector('.chapter-text')
+    return body.scrollHeight > body.clientHeight + 1 || body.scrollWidth > body.clientWidth + 1
+  }).length
+  return {
+    viewport: [innerWidth, innerHeight], scrollTop: scroll.scrollTop, clip: box(clip),
+    bars: bars.map(b => b ? box(b) : null), measured, hits, examples,
+    lines: lines.size, firstLine: visible[0], lastLine: visible.at(-1),
+    minX: Math.min(...visible.map(line => line.left)), maxX: Math.max(...visible.map(line => line.right)),
+    pageCount: pages.length, pageIndex: pages.indexOf(active), overflow,
+    transition: active && getComputedStyle(active.parentElement).transitionDuration,
+    pageWidth: active?.getBoundingClientRect().width, column: box(text.getBoundingClientRect()),
+    chapter: [...scroll.querySelectorAll('.chapter-text p')].map(p => p.textContent).join(''),
+  }
+}
+
+async function verifyReaderText(browser, profile, standalone, wrapped) {
+  const original = api.getBookContent
+  const mode = standalone ? 'standalone' : 'tab'
+  const id = [profile, mode, wrapped ? 'wrapped' : 'original'].join('-')
+  const phone = profile === 'iphone'
+  const { context, page, errors } = await setup(browser, profile, standalone)
+  const rows = []
+  if (wrapped) api.getBookContent = original.split('\n').map(p => p.repeat(4)).join('\n')
+  const expected = api.getBookContent.replaceAll('\n', '')
+  const inspect = async (state, pageIndex = -1) => {
+    await page.waitForTimeout(650)
+    const { chapter, ...row } = await page.evaluate(measureReaderText)
+    const name = id + '-' + state
+    console.log(name, row.measured, 'glyphs', row.hits, 'overflow', row.overflow)
+    await page.screenshot({ path: path.join(output, name + '.png') })
+    assert.equal(chapter, expected, name + ' lost, repeated or reordered text')
+    assert(row.measured > 0 && row.lines > 0, name)
+    assert.deepEqual(row.hits, { left: 0, right: 0 }, JSON.stringify(row.examples))
+    assert.equal(row.scrollTop, state === 'scrolled' ? 320 : 0)
+    const [width] = row.viewport
+    if (width > 768) {
+      const [left, right] = row.bars
+      assert(left && right && left[2] && right[2])
+      assert(row.minX >= left[0] + left[2] && row.maxX <= right[0], name)
+    } else {
+      assert.deepEqual(row.bars, [null, null])
+      assert.equal(row.column[0], 24)
+    }
+    if (state === 'reflow') assert.equal(parseFloat(row.transition), 0)
+    if (state === 'turn') assert(parseFloat(row.transition) > 0)
+    if (pageIndex >= 0) {
+      assert.equal(row.pageWidth, width)
+      assert(row.pageCount > 1 && row.pageIndex >= 0)
+      assert.equal(row.pageIndex, pageIndex)
+      assert.equal(row.overflow, 0, name)
+      assert(row.firstLine.top >= row.clip[1] && row.lastLine.bottom <= row.clip[1] + row.clip[3])
+    }
+    rows.push({ state, chapterCharacters: chapter.length, exactChapterMatch: true, ...row })
+  }
+  try {
+    await page.goto(origin)
+    await page.locator('.book-name').first().click()
+    await page.locator('.chapter-title').waitFor()
+    if (phone) {
+      await page.evaluate(() => document.documentElement.style.setProperty('--fixture-inset', '0px'))
+      await page.setViewportSize({ width: 844, height: 390 })
+    }
+    await inspect('vertical')
+    const scroll = page.locator('.reader-scroll-container')
+    await scroll.evaluate(el => el.scrollTo({ top: 320, behavior: 'instant' }))
+    await inspect('scrolled')
+    await scroll.evaluate(el => el.scrollTo({ top: 0, behavior: 'instant' }))
+    await settle(page)
+    await page.locator('.sidebar-item').filter({ hasText: '设置' }).click()
+    await page.locator('.swatch').nth(2).click()
+    await page.getByText('左右翻页', { exact: true }).click()
+    await page.locator('.reader-overlay').evaluate(el => el.click())
+    await page.locator('.reader-overlay').waitFor({ state: 'detached' })
+    await page.locator('.horizontal-page').nth(1).waitFor({ state: 'attached' })
+    await inspect('first', 0)
+    await page.mouse.click(phone ? 675 : 656, phone ? 312 : 944)
+    await inspect('turn', 1)
+    if (wrapped) {
+      if (phone) await page.evaluate(() => document.documentElement.style.removeProperty('--fixture-inset'))
+      await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1180, height: 820 })
+      await inspect('reflow', 1)
+    }
+    assert.deepEqual(errors, [])
+    save(id, { commit, engine: browser.browserType().name(), version: browser.version(), profile, standalone, wrapped, rows })
+  } finally {
+    api.getBookContent = original
+    await context.close()
+  }
+}
+
 async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.2', resolve))
   origin = 'http://127.0.0.2:' + server.address().port
@@ -439,7 +574,12 @@ async function main() {
     console.log(type.name(), browser.version())
     try {
       if (!process.env.BOOT_ONLY) for (const standalone of [false, true]) {
-        for (const profile of targets) await sequence(browser, profile, standalone)
+        for (const profile of targets) {
+          if (!process.env.TEXT_ONLY) await sequence(browser, profile, standalone)
+          if (type === webkit) {
+            for (const wrapped of [false, true]) await verifyReaderText(browser, profile, standalone, wrapped)
+          }
+        }
       }
       if (type === chromium) await startupCases(browser)
     } finally { await browser.close() }

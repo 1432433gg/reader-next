@@ -72,7 +72,7 @@ defineEmits<{
   overflow-y: auto;
   scrollbar-width: none;
   transform: translateY(-50%);
-  width: 64px;
+  width: var(--reader-sidebar-width);
   z-index: 20;
   display: flex;
   flex-direction: column;

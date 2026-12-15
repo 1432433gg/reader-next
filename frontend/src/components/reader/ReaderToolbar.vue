@@ -77,7 +77,8 @@ defineEmits<{
 <style scoped>
 .reader-toolbar {
   position: fixed;
-  right: 16px;
+  right: var(--reader-toolbar-offset);
+  width: var(--reader-toolbar-width);
   top: 50%;
   /* Keep both ends reachable and the reader edge clear on short landscape screens. */
   max-height: calc(var(--app-visual-height, 100dvh) - 2 * max(32px, var(--safe-area-top), var(--safe-area-bottom)));

@@ -3,7 +3,6 @@ import type { ComputedRef, Ref } from 'vue'
 import type { useReaderStore } from '../stores/reader'
 
 type ReaderStore = ReturnType<typeof useReaderStore>
-const HORIZONTAL_PAGE_SIDE_PADDING = 24
 const HORIZONTAL_PAGE_VERTICAL_PADDING = 24
 const HORIZONTAL_PAGE_MIN_BOTTOM_GUARD = 18
 const HORIZONTAL_PAGE_BOTTOM_GUARD_LINES = 0.5
@@ -206,7 +205,8 @@ export function useHorizontalPaging(
       Math.ceil(lineHeightPx * HORIZONTAL_PAGE_BOTTOM_GUARD_LINES),
     )
     return {
-      innerWidth: Math.max(120, horizontalPageStep.value - HORIZONTAL_PAGE_SIDE_PADDING * 2),
+      // Use the same inherited padding as .horizontal-page without changing its full-width step.
+      innerWidth: `calc(${horizontalPageStep.value}px - 2 * var(--reader-side-padding))`,
       pageHeight: Math.max(160, container.clientHeight - HORIZONTAL_PAGE_VERTICAL_PADDING * 2 - bottomGuard),
     }
   }
@@ -242,7 +242,8 @@ export function useHorizontalPaging(
     measurer.style.position = 'fixed'
     measurer.style.left = '-99999px'
     measurer.style.top = '0'
-    measurer.style.width = `${innerWidth}px`
+    measurer.className = 'horizontal-page-content'
+    measurer.style.width = innerWidth
     measurer.style.height = `${pageHeight}px`
     measurer.style.overflow = 'hidden'
     measurer.style.visibility = 'hidden'
@@ -255,7 +256,7 @@ export function useHorizontalPaging(
     measurer.style.wordBreak = 'normal'
     measurer.style.overflowWrap = 'break-word'
     measurer.style.textAlign = 'left'
-    document.body.appendChild(measurer)
+    container.appendChild(measurer)
 
     const pages: string[] = []
     let currentParts: string[] = [titleHtml]
@@ -408,7 +409,7 @@ export function useHorizontalPaging(
 
     const mergedPages = mergeOrphanPunctuationPages(pages)
 
-    document.body.removeChild(measurer)
+    measurer.remove()
     horizontalPages.value = mergedPages
     horizontalPageIndex.value = Math.min(horizontalPageIndex.value, mergedPages.length - 1)
 

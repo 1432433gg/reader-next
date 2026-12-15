@@ -1,7 +1,7 @@
 ﻿<template>
   <div
     class="reader-view"
-    :class="{ 'disable-system-callout': disableSystemCallout }"
+    :class="{ 'disable-system-callout': disableSystemCallout, 'with-side-controls': !isMobile }"
     :style="{
       background: theme.body,
       color: theme.fontColor,
@@ -141,7 +141,6 @@
           fontWeight: config.fontWeight,
           lineHeight: config.lineHeight,
           '--reader-page-width': config.pageWidth + 'px',
-          '--reader-side-padding': '24px',
           '--reader-page-step': horizontalPageStepStyle,
         }"
       >
@@ -583,7 +582,13 @@ const horizontalPageTransform = computed(() => {
   const offset = horizontalPageIndex.value * Math.max(1, horizontalPageStep.value)
   return `translate3d(${-offset}px, 0, 0)`
 })
+// A resize changes the whole page stride. Only animate turns within the same layout.
+const animatePageTurn = ref(false)
+watch([horizontalPageStep, horizontalPageIndex], ([step], [previousStep]) => {
+  animatePageTurn.value = step === previousStep
+})
 const horizontalPageTransitionDuration = computed(() => {
+  if (!animatePageTurn.value) return '0ms'
   const duration = Number(config.value.animateDuration) || 0
   if (duration <= 0) return '0ms'
   return `${Math.min(220, duration)}ms`
@@ -1813,6 +1818,12 @@ watch(() => store.isSpeaking, (speaking) => {
   --reader-bottom-inset: min(var(--safe-area-bottom), 20px);
   /* 顶部在安全区之外再留的空白，主屏幕应用里才需要，见下面 display-mode: standalone */
   --reader-top-extra: 0px;
+  /* Reserve the larger footprint on both sides to keep the chapter centered. */
+  --reader-sidebar-width: 64px;
+  --reader-toolbar-width: 46px;
+  --reader-toolbar-offset: 16px;
+  --reader-control-inset: 0px;
+  --reader-side-padding: calc(24px + var(--reader-control-inset));
   padding-top: calc(var(--safe-area-top) + var(--reader-top-extra));
   padding-bottom: var(--reader-bottom-inset);
   box-sizing: border-box;
@@ -1852,6 +1863,14 @@ watch(() => store.isSpeaking, (speaking) => {
 .reader-edge-bottom {
   bottom: 0;
   height: var(--reader-bottom-inset);
+}
+
+.reader-view.with-side-controls {
+  --reader-control-inset: max(var(--reader-sidebar-width), var(--reader-toolbar-width) + var(--reader-toolbar-offset));
+}
+
+.reader-scroll-container:not(.horizontal-page-mode) {
+  padding-inline: var(--reader-control-inset);
 }
 
 .reader-scroll-container {
