@@ -3,32 +3,23 @@ import { ref, watch, computed } from 'vue'
 import { getUserInfo } from '../api/user'
 import { dismissVersionUpdate, getVersionUpdate } from '../api/update'
 import type { UserInfo, VersionUpdateInfo } from '../types'
-import { applySystemTheme } from '../utils/systemUi'
+import { readTheme, savePreference } from '../utils/systemUi'
 import { computeNeedSecureKey, readStoredSecureKey, SECURE_KEY_STORAGE_KEY } from '../utils/secureAccess'
 
 export const useAppStore = defineStore('app', () => {
   const STATS_KEY = 'reader-stats'
   // ─── Theme ───
-  const savedTheme = localStorage.getItem('theme') as 'light' | 'dark' | null
-  const legacyReaderNight = localStorage.getItem('reader-isNight') === 'true'
-  const theme = ref<'light' | 'dark'>(
-    savedTheme || (legacyReaderNight ? 'dark' : 'light')
-  )
+  const theme = ref(readTheme())
 
   function setTheme(value: 'light' | 'dark') {
     theme.value = value
-    localStorage.setItem('theme', value)
-    applySystemTheme(value)
   }
 
   function toggleTheme() {
     setTheme(theme.value === 'light' ? 'dark' : 'light')
   }
 
-  watch(theme, (val) => {
-    localStorage.setItem('theme', val)
-    applySystemTheme(val)
-  }, { immediate: true })
+  watch(theme, value => savePreference('theme', value), { immediate: true, flush: 'sync' })
 
   // ─── User ───
   const userInfo = ref<UserInfo | null>(null)
@@ -37,7 +28,10 @@ export const useAppStore = defineStore('app', () => {
   const secureKeyRequired = ref(false)
   const adminAuthorized = ref(false)
   const isLoggedIn = ref(false)
-  const secureKey = ref(readStoredSecureKey())
+  const secureKey = ref('')
+  try {
+    secureKey.value = readStoredSecureKey()
+  } catch { /* Storage can be disabled during startup. */ }
   const versionUpdate = ref<VersionUpdateInfo | null>(null)
   const versionUpdateLoading = ref(false)
   const versionUpdateChecked = ref(false)

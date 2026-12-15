@@ -3,11 +3,39 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <meta name="theme-color" content="#c97f3a" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#faf9f7" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141414" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="msapplication-navbutton-color" content="#c97f3a" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="color-scheme" content="light" />
+    <meta name="msapplication-navbutton-color" content="#ffffff" />
+    <script>
+      // Keep the first paint in sync with the saved app preference, even offline.
+      (() => {
+        let mode = 'light'
+        try {
+          const saved = localStorage.getItem('theme')
+          mode = saved === 'light' || saved === 'dark' ? saved
+            : localStorage.getItem('reader-isNight') === 'true' ? 'dark' : 'light'
+        } catch {}
+        const root = document.documentElement
+        root.dataset.theme = mode
+        let color = mode === 'dark' ? '#1e1e1e' : '#ffffff'
+        if (/^#\/reader\/?(?:[?#]|$)/i.test(location.hash)) {
+          const bodies = /* reader-bodies */ []
+          let index = 0
+          try { index = Number(localStorage.getItem('reader-themeIndex')) } catch {}
+          if (bodies.length) {
+            color = mode === 'dark' ? bodies[bodies.length - 1] : bodies[index] || bodies[0]
+            root.style.backgroundColor = color
+            const rgb = getComputedStyle(root).backgroundColor.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/)
+            if (rgb) mode = 299 * rgb[1] + 587 * rgb[2] + 114 * rgb[3] < 128000 ? 'dark' : 'light'
+          }
+        }
+        root.style.backgroundColor = color
+        root.style.colorScheme = mode
+        document.querySelector('meta[name="theme-color"]').content = color
+        document.querySelector('meta[name="msapplication-navbutton-color"]').content = color
+        document.querySelector('meta[name="color-scheme"]').content = mode
+      })()
+    </script>
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <!--

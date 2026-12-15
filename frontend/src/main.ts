@@ -15,4 +15,5 @@ app.use(router)
 registerViewportSync()
 registerPwa(useAppStore(pinia))
 
-app.mount('#app')
+// Preserve the early reader color while the initial route chunk loads.
+void router.isReady().then(() => app.mount('#app'))

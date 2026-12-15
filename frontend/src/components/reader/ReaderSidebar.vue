@@ -67,12 +67,15 @@ defineEmits<{
   position: fixed;
   left: 0;
   top: 50%;
+  /* Keep both ends reachable and the reader edge clear on short landscape screens. */
+  max-height: calc(var(--app-visual-height, 100dvh) - 2 * max(32px, var(--safe-area-top), var(--safe-area-bottom)));
+  overflow-y: auto;
+  scrollbar-width: none;
   transform: translateY(-50%);
   width: 64px;
   z-index: 20;
   display: flex;
   flex-direction: column;
-  justify-content: center;
   gap: 32px;
   padding: 24px 0;
   border-radius: 0 16px 16px 0;
@@ -83,6 +86,7 @@ defineEmits<{
 }
 
 .sidebar-items {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: center;

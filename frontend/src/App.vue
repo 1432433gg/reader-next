@@ -28,9 +28,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAppStore } from './stores/app'
+import { useReaderStore } from './stores/reader'
+import { applySystemTheme } from './utils/systemUi'
 import AppTopBar from './components/AppTopBar.vue'
 import AppBottomNav from './components/AppBottomNav.vue'
 import SettingsDrawer from './components/SettingsDrawer.vue'
@@ -41,11 +43,20 @@ import WebdavManager from './components/WebdavManager.vue'
 
 const route = useRoute()
 const appStore = useAppStore()
+const reader = useReaderStore()
 
 const showHeader = computed(() => route.name !== 'reader')
 const showBottomNav = computed(() => route.name !== 'reader')
 
+function syncSurface() {
+  applySystemTheme(appStore.theme, showHeader.value ? undefined : reader.currentTheme.body)
+}
+
+watchEffect(syncSurface)
+
 onMounted(() => {
+  window.addEventListener('pageshow', syncSurface)
+  document.addEventListener('visibilitychange', syncSurface)
   appStore.fetchUserInfo()
 })
 
@@ -61,6 +72,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('pageshow', syncSurface)
+  document.removeEventListener('visibilitychange', syncSurface)
   window.removeEventListener('need-login', handleNeedLogin)
 })
 </script>

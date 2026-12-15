@@ -1,10 +1,18 @@
 import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
+import { themePresets } from './src/utils/readerThemes'
 import pkg from './package.json'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), {
+    // Inline the same reader backgrounds before any module or stylesheet can load.
+    name: 'reader-startup-colors',
+    transformIndexHtml(html) {
+      const bodies = JSON.stringify(themePresets.map(theme => theme.body))
+      return html.replace('/* reader-bodies */ []', bodies.replaceAll('<', '\\u003c'))
+    },
+  }],
   define: {
     __APP_VERSION__: JSON.stringify(`v${pkg.version}`),
   },

@@ -79,6 +79,10 @@ defineEmits<{
   position: fixed;
   right: 16px;
   top: 50%;
+  /* Keep both ends reachable and the reader edge clear on short landscape screens. */
+  max-height: calc(var(--app-visual-height, 100dvh) - 2 * max(32px, var(--safe-area-top), var(--safe-area-bottom)));
+  overflow-y: auto;
+  scrollbar-width: none;
   transform: translateY(-50%);
   z-index: 20;
   display: flex;

@@ -1,55 +1,50 @@
 export type SystemThemeMode = 'light' | 'dark'
 
-function upsertMeta(name: string, content: string, media?: string) {
-  const selector = media
-    ? `meta[name="${name}"][media="${media}"]`
-    : `meta[name="${name}"]:not([media])`
-  const existing = document.querySelector(selector) as HTMLMetaElement | null
-  const meta = document.createElement('meta')
-  meta.setAttribute('name', name)
-  meta.setAttribute('content', content)
-  if (media) {
-    meta.setAttribute('media', media)
+export function readPreference(key: string) {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
   }
-  if (existing?.parentNode) {
-    existing.parentNode.replaceChild(meta, existing)
-  } else {
-    document.head.appendChild(meta)
-  }
-  return meta
 }
 
-export function applySystemTheme(mode: SystemThemeMode, themeColor?: string) {
-  if (typeof document === 'undefined') return
+export function savePreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value)
+  } catch { /* Keep the in-memory appearance when storage is disabled or full. */ }
+}
 
-  const resolvedThemeColor = themeColor || (mode === 'dark' ? '#141414' : '#faf9f7')
+export function readTheme(): SystemThemeMode {
+  const saved = readPreference('theme')
+  if (saved === 'light' || saved === 'dark') return saved
+  return readPreference('reader-isNight') === 'true' ? 'dark' : 'light'
+}
+
+function updateMeta(name: string, content: string) {
+  const meta = document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)
+  if (meta && meta.content !== content) meta.content = content
+}
+
+// A dark reader surface can be selected without enabling global night mode.
+function readerScheme(root: HTMLElement, fallback: SystemThemeMode): SystemThemeMode {
+  const rgb = getComputedStyle(root).backgroundColor.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/)
+  if (!rgb) return fallback
+  const [, r, g, b] = rgb.map(Number)
+  return (299 * r + 587 * g + 114 * b) < 128000 ? 'dark' : 'light'
+}
+
+export function applySystemTheme(mode: SystemThemeMode, readerBody?: string) {
   const root = document.documentElement
-  const app = document.getElementById('app')
+  root.dataset.theme = mode
+  const color = readerBody || getComputedStyle(root).getPropertyValue('--color-bg-elevated').trim()
+    || (mode === 'dark' ? '#1e1e1e' : '#ffffff')
 
-  root.setAttribute('data-theme', mode)
-  root.style.setProperty('color-scheme', mode)
-  root.style.colorScheme = mode
-  root.style.background = resolvedThemeColor
-  root.style.backgroundColor = resolvedThemeColor
-  document.body.style.background = resolvedThemeColor
-  document.body.style.backgroundColor = resolvedThemeColor
-  document.body.style.colorScheme = mode
-  if (app) {
-    app.style.background = resolvedThemeColor
-    app.style.backgroundColor = resolvedThemeColor
-    app.style.colorScheme = mode
-  }
-
-  upsertMeta('theme-color', resolvedThemeColor)
-  upsertMeta('theme-color', mode === 'light' ? resolvedThemeColor : '#faf9f7', '(prefers-color-scheme: light)')
-  upsertMeta('theme-color', mode === 'dark' ? resolvedThemeColor : '#141414', '(prefers-color-scheme: dark)')
-  upsertMeta('msapplication-navbutton-color', resolvedThemeColor)
-  upsertMeta('color-scheme', mode)
-  // 不透明状态栏，原因见 index.html
-  upsertMeta('apple-mobile-web-app-status-bar-style', 'default')
-
-  requestAnimationFrame(() => {
-    upsertMeta('theme-color', resolvedThemeColor)
-    upsertMeta('msapplication-navbutton-color', resolvedThemeColor)
-  })
+  if (readerBody) root.style.setProperty('--reader-body', readerBody)
+  else root.style.removeProperty('--reader-body')
+  root.style.backgroundColor = color
+  const scheme = readerBody ? readerScheme(root, mode) : mode
+  root.style.colorScheme = scheme
+  updateMeta('theme-color', color)
+  updateMeta('msapplication-navbutton-color', color)
+  updateMeta('color-scheme', scheme)
 }

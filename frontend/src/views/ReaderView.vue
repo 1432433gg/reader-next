@@ -288,7 +288,6 @@ import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useReaderStore, fontPresets } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import { getBookInfo } from '../api/bookshelf'
-import { applySystemTheme } from '../utils/systemUi'
 import { countBrowserBookCache } from '../utils/browserCache'
 import { APP_VIEWPORT_CHANGE_EVENT, syncViewportSize } from '../utils/viewport'
 import { isReaderInteractiveClickTarget } from '../utils/readerClick'
@@ -352,7 +351,7 @@ const chromeTheme = computed(() => {
 const scrollContainerRef = ref<HTMLElement>()
 const chapterTextRef = ref<HTMLElement>()
 const showControls = ref(false)
-const isMobile = ref(false)
+const isMobile = ref(window.innerWidth <= 768)
 const viewportWidth = ref(typeof window === 'undefined' ? 0 : window.innerWidth)
 let speechTimerTicker: number | null = null
 let suppressNextTapUntil = 0
@@ -1625,7 +1624,6 @@ onMounted(async () => {
     window.addEventListener('beforeunload', handleBeforeUnload)
     document.addEventListener('visibilitychange', handleVisibilityChange)
     store.fetchVoices()
-  applySystemTheme(store.isNight ? 'dark' : appStore.theme, store.currentTheme.body)
   if (typeof window !== 'undefined' && window.speechSynthesis) {
     window.speechSynthesis.onvoiceschanged = () => store.fetchVoices()
   }
@@ -1669,7 +1667,6 @@ onUnmounted(() => {
   if (typeof window !== 'undefined' && window.speechSynthesis) {
     window.speechSynthesis.onvoiceschanged = null
   }
-  applySystemTheme(appStore.theme)
   store.closePanel()
 })
 
@@ -1794,14 +1791,6 @@ watch(() => store.isSpeaking, (speaking) => {
     clearReadingClass()
   }
 })
-
-watch(
-  [() => store.isNight, () => store.currentTheme.body, () => appStore.theme],
-  ([isNight, body]) => {
-    applySystemTheme(isNight ? 'dark' : appStore.theme, body)
-  },
-  { immediate: true },
-)
 </script>
 
 <style scoped>
@@ -1816,7 +1805,7 @@ watch(
   display: flex;
   position: relative;
   overflow: hidden;
-  transition: background 0.3s, color 0.3s;
+  transition: color 0.3s;
   /*
    * 底部只留一部分安全区：iPhone 底部安全区 34px，正文离屏幕底边 20px 刚好在横条上方，
    * 不用整块空着。没有横条的设备安全区是 0，不受影响。

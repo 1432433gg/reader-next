@@ -19,13 +19,12 @@ html {
 }
 
 body {
+  background-color: inherit;
   font-family: var(--font-body);
   font-size: var(--text-base);
   line-height: var(--leading-normal);
   color: var(--color-text);
-  background-color: var(--color-bg);
-  transition: background-color var(--duration-slow) var(--ease-out),
-              color var(--duration-slow) var(--ease-out);
+  transition: color var(--duration-slow) var(--ease-out);
   overflow-x: hidden;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -41,7 +40,11 @@ html, body, #app {
   min-height: 100vh;
   min-height: 100dvh;
   min-height: var(--app-height, 100dvh);
-  background-color: var(--color-bg);
+}
+
+/* Leave the boot surface visible until Vue mounts the header and canvas. */
+#app[data-v-app] {
+  background-color: var(--reader-body, var(--color-bg));
 }
 
 /*

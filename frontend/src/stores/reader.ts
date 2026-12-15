@@ -1,5 +1,7 @@
 ﻿import { defineStore } from 'pinia'
 import { ref, computed, reactive, watch } from 'vue'
+import { themePresets } from '../utils/readerThemes'
+import { readPreference, savePreference } from '../utils/systemUi'
 import { useAppStore } from './app'
 import { useBookshelfStore } from './bookshelf'
 import {
@@ -20,6 +22,8 @@ import type { Book, BookChapter, Bookmark, ReplaceRule } from '../types'
 import { getBrowserCachedChapter, setBrowserCachedChapter } from '../utils/browserCache'
 import { isLocalTxtBook } from '../utils/localBook'
 import { saveRecentReadBook } from '../utils/recentBooks'
+
+export { themePresets, type ThemePreset } from '../utils/readerThemes'
 
 const READER_SESSION_KEY = 'reader-last-session'
 const READER_READ_HISTORY_PREFIX = 'reader-read-history:'
@@ -117,27 +121,6 @@ function migrateLegacyReadConfig(saved: Partial<ReadConfig> & Record<string, unk
 function normalizeNumber(value: unknown, fallback: number, min = Number.NEGATIVE_INFINITY) {
   return typeof value === 'number' && Number.isFinite(value) && value >= min ? value : fallback
 }
-
-/* ─── Theme presets ─── */
-export interface ThemePreset {
-  name: string
-  body: string
-  content: string
-  fontColor: string
-  popup: string
-}
-
-export const themePresets: ThemePreset[] = [
-  { name: '默认', body: '#f5ede4', content: '#fff9f0', fontColor: '#333', popup: '#fff' },
-  { name: '纯白', body: '#ffffff', content: '#ffffff', fontColor: '#333', popup: '#fff' },
-  { name: '琥珀', body: '#f5e6ce', content: '#faf0e4', fontColor: '#5b4636', popup: '#faf0e4' },
-  { name: '薄荷', body: '#e0f0e8', content: '#eaf5ef', fontColor: '#2d4a3e', popup: '#eaf5ef' },
-  { name: '天蓝', body: '#dce8f0', content: '#e8f0f6', fontColor: '#2c3e50', popup: '#e8f0f6' },
-  { name: '粉白', body: '#f5e4e8', content: '#faf0f3', fontColor: '#4a2d36', popup: '#faf0f3' },
-  { name: '浅灰', body: '#eaeaea', content: '#f5f5f5', fontColor: '#333', popup: '#f5f5f5' },
-  { name: '暗灰', body: '#808080', content: '#999', fontColor: '#eee', popup: '#888' },
-  { name: '暗夜', body: '#141414', content: '#16213e', fontColor: '#c8c8c8', popup: '#141414' },
-]
 
 /* ─── Font presets ─── */
 export const fontPresets = [
@@ -296,12 +279,12 @@ export const useReaderStore = defineStore('reader', () => {
   }
 
   /* ─── Theme ─── */
-  const themeIndex = ref(parseInt(localStorage.getItem('reader-themeIndex') || '0'))
+  const themeIndex = ref(Number(readPreference('reader-themeIndex')) || 0)
   const isNight = computed({
     get: () => appStore.theme === 'dark',
     set: (value: boolean) => {
       appStore.setTheme(value ? 'dark' : 'light')
-      localStorage.setItem('reader-isNight', String(value))
+      savePreference('reader-isNight', String(value))
     },
   })
 
@@ -313,8 +296,7 @@ export const useReaderStore = defineStore('reader', () => {
   function setThemeIndex(idx: number) {
     themeIndex.value = idx
     isNight.value = false
-    localStorage.setItem('reader-themeIndex', String(idx))
-    localStorage.setItem('reader-isNight', 'false')
+    savePreference('reader-themeIndex', String(idx))
   }
 
   function toggleNight() {
