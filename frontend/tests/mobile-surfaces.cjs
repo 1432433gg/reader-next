@@ -127,7 +127,11 @@ async function check(page, label, expected, inset, standalone, capture = true) {
   const { data, width } = PNG.sync.read(png)
   const sample = (x, y) => '#' + data.subarray((y * width + x) * 4, (y * width + x) * 4 + 3).toString('hex')
   m.pixels = [sample(2, 0), sample(Math.floor(width / 2), 0), sample(width - 3, 0)]
-  if (m.edge && m.edge[3]) m.pixels.push(sample(2, m.edge[3] - 1), sample(2, m.edge[3]))
+  if (m.edge && m.edge[3]) {
+    // At the seam avoid the sidebar shadow in landscape and scrolling text in portrait.
+    m.seamX = width > m.viewport[1] ? Math.floor(width / 2) : 2
+    m.pixels.push(sample(m.seamX, m.edge[3] - 1), sample(m.seamX, m.edge[3]))
+  }
   const row = { label, expected, inset, ...m }
   try {
     assert.equal(m.standalone, standalone)
