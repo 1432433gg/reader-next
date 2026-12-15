@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.7
+
+- Match the mobile top edge to the shelf header and active reading background, including startup and offline colors.
+- Keep text clear of side controls on wide screens and retain the current passage when rotating in horizontal paging mode.
+- Stable images are `ghcr.io/1432433gg/reader-next:1.2.7` and `latest`. Keep WebView Next at 1.1.2, including when rolling Reader back to 1.2.6.
+
 ## 1.2.6
 
 - 书源工作区「验证调试」支持标准、JavaScript 和 WebView 书源。完成站点交互后，可继续测试搜索或章节。

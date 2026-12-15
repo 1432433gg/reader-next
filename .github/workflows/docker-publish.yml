@@ -130,15 +130,16 @@ jobs:
         run: |
           set -euo pipefail
           numeric_tag=${IMAGE_TAGS%%,*}
-          if [[ $numeric_tag == 1.2.1 || $numeric_tag == 1.2.2 || $numeric_tag == 1.2.3 || $numeric_tag == 1.2.4 || $numeric_tag == 1.2.5 || $numeric_tag == 1.2.6 ]]; then
+          if [[ $numeric_tag == 1.2.1 || $numeric_tag == 1.2.2 || $numeric_tag == 1.2.3 || $numeric_tag == 1.2.4 || $numeric_tag == 1.2.5 || $numeric_tag == 1.2.6 || $numeric_tag == 1.2.7 ]]; then
             if result=$(docker buildx imagetools inspect "$IMAGE_NAME:$numeric_tag" 2>&1); then
               echo "Reader $numeric_tag is already published; compare the existing digest before resuming." >&2
               exit 1
             fi
-            if ! grep -Eqi 'not found|manifest unknown' <<< "$result"; then
-              echo "$result" >&2
-              exit 1
-            fi
+            # Only a missing manifest for this image may proceed. Other lookup failures stop the job.
+            case "${result#ERROR: }" in
+              "manifest unknown"|"$IMAGE_NAME:$numeric_tag: not found"|"$IMAGE_NAME:$numeric_tag: manifest unknown") ;;
+              *) echo "$result" >&2; exit 1 ;;
+            esac
           fi
           IFS=, read -r -a tags <<< "$IMAGE_TAGS"
           args=()
