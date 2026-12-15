@@ -48,7 +48,7 @@ async function setup(browser, profile, standalone, prefs = {}, system = 'dark', 
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: true,
     hasTouch: true, colorScheme: system, serviceWorkers: sw ? 'allow' : 'block' })
   const page = await context.newPage()
-  page.setDefaultTimeout(7000)
+  page.setDefaultTimeout(20000)
   const errors = []
   page.on('pageerror', e => { errors.push(e.message); console.warn(e.message) })
   await page.route('https://**/*', r => r.abort())
@@ -471,6 +471,10 @@ function measureReaderText() {
       }
     }
   }
+  const bodies = pages.map(page => [...page.querySelectorAll('.chapter-text p')].map(p => p.textContent).join(''))
+  const pageIndex = pages.indexOf(active)
+  const start = active ? bodies.slice(0, pageIndex).join('').length : null
+  const end = active ? start + bodies[pageIndex].length : null
   const visible = [...lines.values()]
   const overflow = pages.filter(p => {
     const body = p.querySelector('.chapter-text')
@@ -481,7 +485,7 @@ function measureReaderText() {
     bars: bars.map(b => b ? box(b) : null), measured, hits, examples,
     lines: lines.size, firstLine: visible[0], lastLine: visible.at(-1),
     minX: Math.min(...visible.map(line => line.left)), maxX: Math.max(...visible.map(line => line.right)),
-    pageCount: pages.length, pageIndex: pages.indexOf(active), overflow,
+    pageCount: pages.length, pageIndex, start, end, overflow,
     transition: active && getComputedStyle(active.parentElement).transitionDuration,
     pageWidth: active?.getBoundingClientRect().width, column: box(text.getBoundingClientRect()),
     chapter: [...scroll.querySelectorAll('.chapter-text p')].map(p => p.textContent).join(''),
@@ -497,8 +501,8 @@ async function verifyReaderText(browser, profile, standalone, wrapped) {
   const rows = []
   if (wrapped) api.getBookContent = original.split('\n').map(p => p.repeat(4)).join('\n')
   const expected = api.getBookContent.replaceAll('\n', '')
-  const inspect = async (state, pageIndex = -1) => {
-    await page.waitForTimeout(650)
+  const inspect = async (state, pageIndex, delay = 650) => {
+    await page.waitForTimeout(delay)
     const { chapter, ...row } = await page.evaluate(measureReaderText)
     const name = id + '-' + state
     console.log(name, row.measured, 'glyphs', row.hits, 'overflow', row.overflow)
@@ -516,16 +520,18 @@ async function verifyReaderText(browser, profile, standalone, wrapped) {
       assert.deepEqual(row.bars, [null, null])
       assert.equal(row.column[0], 24)
     }
-    if (state === 'reflow') assert.equal(parseFloat(row.transition), 0)
-    if (state === 'turn') assert(parseFloat(row.transition) > 0)
-    if (pageIndex >= 0) {
+    if (state === 'reflow' || state === 'settled') assert.equal(parseFloat(row.transition), 0)
+    if (state.startsWith('turn') || state === 'next') assert(parseFloat(row.transition) > 0)
+    if (state !== 'vertical' && state !== 'scrolled') {
       assert.equal(row.pageWidth, width)
       assert(row.pageCount > 1 && row.pageIndex >= 0)
-      assert.equal(row.pageIndex, pageIndex)
+      if (pageIndex !== undefined) assert.equal(row.pageIndex, pageIndex)
+      assert(row.end > row.start, name)
       assert.equal(row.overflow, 0, name)
       assert(row.firstLine.top >= row.clip[1] && row.lastLine.bottom <= row.clip[1] + row.clip[3])
     }
     rows.push({ state, chapterCharacters: chapter.length, exactChapterMatch: true, ...row })
+    return row
   }
   try {
     await page.goto(origin)
@@ -547,13 +553,25 @@ async function verifyReaderText(browser, profile, standalone, wrapped) {
     await page.locator('.reader-overlay').evaluate(el => el.click())
     await page.locator('.reader-overlay').waitFor({ state: 'detached' })
     await page.locator('.horizontal-page').nth(1).waitFor({ state: 'attached' })
-    await inspect('first', 0)
-    await page.mouse.click(phone ? 675 : 656, phone ? 312 : 944)
-    await inspect('turn', 1)
-    if (wrapped) {
+    let before = await inspect('first', 0)
+    assert.equal(before.start, 0)
+    const rotate = phone || wrapped
+    for (let turn = 1; turn <= (rotate ? 6 : 1); turn++) {
+      await page.mouse.click(phone ? 675 : 656, phone ? 312 : 944)
+      const after = await inspect(turn === 1 ? 'turn' : 'turn' + turn, turn)
+      assert.equal(after.start, before.end, id + ' discontinuous turn ' + turn)
+      before = after
+    }
+    if (rotate) {
       if (phone) await page.evaluate(() => document.documentElement.style.removeProperty('--fixture-inset'))
       await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1180, height: 820 })
-      await inspect('reflow', 1)
+      const reflow = await inspect('reflow', undefined, 1600)
+      assert(reflow.start <= before.start && before.start < reflow.end, id + ' skipped reading position')
+      const settled = await inspect('settled', reflow.pageIndex, 1600)
+      assert.deepEqual([settled.start, settled.end], [reflow.start, reflow.end], id + ' position drift')
+      await page.mouse.click(phone ? 312 : 944, phone ? 675 : 656)
+      const next = await inspect('next', settled.pageIndex + 1)
+      assert.equal(next.start, settled.end, id + ' discontinuous turn after rotation')
     }
     assert.deepEqual(errors, [])
     save(id, { commit, engine: browser.browserType().name(), version: browser.version(), profile, standalone, wrapped, rows })

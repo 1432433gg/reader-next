@@ -1,6 +1,7 @@
 import { computed, nextTick, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 import type { useReaderStore } from '../stores/reader'
+import { createHorizontalPosition } from './horizontalPosition'
 
 type ReaderStore = ReturnType<typeof useReaderStore>
 const HORIZONTAL_PAGE_VERTICAL_PADDING = 24
@@ -41,6 +42,8 @@ export function useHorizontalPaging(
   scrollContainerRef: Ref<HTMLElement | undefined>,
 ) {
   const horizontalPageIndex = ref(0)
+  const position = createHorizontalPosition()
+  const animatePageTurn = ref(false)
   const horizontalPageStep = ref(1)
   const horizontalPageStepStyle = computed(() => `${Math.max(1, horizontalPageStep.value)}px`)
   const horizontalPages = ref<string[]>([])
@@ -195,7 +198,9 @@ export function useHorizontalPaging(
   function updateHorizontalMetrics() {
     const container = scrollContainerRef.value
     if (!container || !isHorizontalPageMode.value) return
-    horizontalPageStep.value = Math.max(1, container.clientWidth)
+    const step = Math.max(1, container.clientWidth)
+    if (step !== horizontalPageStep.value) animatePageTurn.value = false
+    horizontalPageStep.value = step
   }
 
   function getHorizontalPageMeasure(container: HTMLElement) {
@@ -228,6 +233,7 @@ export function useHorizontalPaging(
       return
     }
     await nextTick()
+    if (!isHorizontalPageMode.value) return
     const container = scrollContainerRef.value
     if (!container) return
 
@@ -410,8 +416,9 @@ export function useHorizontalPaging(
     const mergedPages = mergeOrphanPunctuationPages(pages)
 
     measurer.remove()
+    animatePageTurn.value = false
     horizontalPages.value = mergedPages
-    horizontalPageIndex.value = Math.min(horizontalPageIndex.value, mergedPages.length - 1)
+    horizontalPageIndex.value = position.reflow(mergedPages)
 
     container.scrollTo({ left: 0, behavior: 'auto' })
     updateHorizontalEndState()
@@ -428,7 +435,17 @@ export function useHorizontalPaging(
     }
   }
 
+  function turnHorizontalPage(direction: 1 | -1) {
+    const index = horizontalPageIndex.value + direction
+    if (index < 0 || index >= horizontalPages.value.length) return
+    position.select(index)
+    animatePageTurn.value = true
+    horizontalPageIndex.value = index
+  }
+
   function resetHorizontalPagePosition() {
+    position.reset()
+    animatePageTurn.value = false
     horizontalPageIndex.value = 0
     const container = scrollContainerRef.value
     if (!container) return
@@ -438,6 +455,8 @@ export function useHorizontalPaging(
 
   return {
     horizontalPageIndex,
+    animatePageTurn,
+    turnHorizontalPage,
     horizontalPageStep,
     horizontalPageStepStyle,
     horizontalPages,

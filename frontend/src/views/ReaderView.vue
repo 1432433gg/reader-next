@@ -548,6 +548,8 @@ const formattedContent = computed(() => formatChapterHtml(store.displayContent |
 
 const {
   horizontalPageIndex,
+  animatePageTurn,
+  turnHorizontalPage,
   horizontalPageStep,
   horizontalPageStepStyle,
   horizontalPages,
@@ -582,11 +584,6 @@ const horizontalPageTransform = computed(() => {
   const offset = horizontalPageIndex.value * Math.max(1, horizontalPageStep.value)
   return `translate3d(${-offset}px, 0, 0)`
 })
-// A resize changes the whole page stride. Only animate turns within the same layout.
-const animatePageTurn = ref(false)
-watch([horizontalPageStep, horizontalPageIndex], ([step], [previousStep]) => {
-  animatePageTurn.value = step === previousStep
-})
 const horizontalPageTransitionDuration = computed(() => {
   if (!animatePageTurn.value) return '0ms'
   const duration = Number(config.value.animateDuration) || 0
@@ -617,6 +614,10 @@ const {
 )
 
 function syncHorizontalPageState() {
+  // An explicit turn supersedes any pending saved-position retry.
+  pendingRestorePosition.value = null
+  pendingRestoreAttempts = 0
+  clearRestoreStabilizers()
   const maxPage = Math.max(0, horizontalPages.value.length - 1)
   const progress = maxPage <= 0 ? 1 : horizontalPageIndex.value / maxPage
   store.setChapterScrollProgress(progress)
@@ -637,7 +638,7 @@ function pageForward() {
       nextChapter()
       return
     }
-    horizontalPageIndex.value = Math.min(maxPage, horizontalPageIndex.value + 1)
+    turnHorizontalPage(1)
     container.scrollTo({ left: 0, behavior: 'auto' })
     syncHorizontalPageState()
     return
@@ -658,7 +659,7 @@ function pageBackward() {
       prevChapter()
       return
     }
-    horizontalPageIndex.value = Math.max(0, horizontalPageIndex.value - 1)
+    turnHorizontalPage(-1)
     container.scrollTo({ left: 0, behavior: 'auto' })
     syncHorizontalPageState()
     return
@@ -1701,7 +1702,7 @@ watch(() => config.value.readMethod, async () => {
   scheduleRestoreReadingPosition()
 })
 
-watch(() => store.currentIndex, () => {
+watch([() => store.book?.bookUrl, () => store.currentIndex, () => store.content], () => {
   if (!isHorizontalPageMode.value) return
   resetHorizontalPagePosition()
   rebuildHorizontalPages()
@@ -1709,12 +1710,9 @@ watch(() => store.currentIndex, () => {
 })
 
 watch(
-  [() => store.content, () => config.value.fontSize, () => config.value.fontWeight, () => config.value.lineHeight, () => config.value.paragraphSpacing, () => config.value.firstLineIndent, showSearch, searchQuery],
+  [currentFontFamily, () => config.value.fontSize, () => config.value.fontWeight, () => config.value.lineHeight, () => config.value.paragraphSpacing, () => config.value.firstLineIndent, showSearch, searchQuery],
   () => {
-    if (isHorizontalPageMode.value) {
-      horizontalPageIndex.value = 0
-      rebuildHorizontalPages()
-    }
+    if (isHorizontalPageMode.value) rebuildHorizontalPages()
   },
 )
 
