@@ -300,7 +300,15 @@ async function sequence(browser, profile, standalone) {
     await scroll.evaluate(el => el.scrollTo({ top: 320, behavior: 'instant' }))
     await take('scroll', green)
     assert(rows.at(-1).scrollTop > 200)
-    await scroll.evaluate(el => el.scrollTo({ top: 0, behavior: 'instant' }))
+    // The reader intentionally dismisses controls on scroll. Wait for that
+    // event before tapping the center to open them again.
+    await scroll.evaluate(el => new Promise(resolve => {
+      if (!el.scrollTop) return resolve()
+      el.addEventListener('scroll', () => resolve(), { once: true })
+      el.scrollTo({ top: 0, behavior: 'instant' })
+    }))
+    await settle(page)
+    assert.equal(await scroll.evaluate(el => el.scrollTop), 0)
     await settings()
     await page.locator('.swatch').nth(2).click()
     await close()
