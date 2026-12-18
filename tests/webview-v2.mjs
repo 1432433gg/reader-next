@@ -1,0 +1,181 @@
+// Disposable test only. All pages and prompt controls are generated here.
+import { strict as assert } from 'node:assert'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, resolve, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+
+const dist = dirname(resolve(process.env.WEBVIEW_TEST_ENTRY))
+const { Renderer } = await import(pathToFileURL(resolve(dist, '../render/renderer.js')))
+const { createRenderServer } = await import(pathToFileURL(resolve(dist, 'server.js')))
+const key = process.env.WEBVIEW_INTERACTIVE_TOKEN
+const scratch = await mkdtemp(join(tmpdir(), 'reader-v2-'))
+async function listen(server) {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return 'http://127.0.0.1:' + server.address().port
+}
+
+let challenge = false
+let renew = false
+let hits = []
+const site = createServer(async (req, res) => {
+  const chunks = []
+  for await (const b of req) chunks.push(b)
+  hits.push([req.method, req.url, Buffer.concat(chunks).toString()])
+  assert.equal(req.headers['x-webview-interactive-token'], undefined)
+  res.setHeader('content-type', 'text/html; charset=utf-8')
+  const accepted = req.headers.cookie?.includes('fixture=yes')
+  if ((challenge && !accepted && !req.url.startsWith('/accepted')) || (renew && req.url === '/two')) {
+    res.writeHead(403, { 'cf-mitigated': 'challenge' })
+    return res.end('<form action="/accepted' + req.url + '"><button autofocus>Fixture consent</button></form>')
+  }
+  if (req.url.startsWith('/accepted')) {
+    res.setHeader('set-cookie', 'fixture=yes; Path=/; HttpOnly')
+  }
+  const path = req.url.replace('/accepted', '').split('?')[0]
+  const pages = {
+    '/search': '<article><span>简体书名與繁體書名</span><a href="/book">详情</a></article>',
+    '/book': '<h1>简体书名與繁體書名</h1><a class="catalog" href="/toc">目录</a>',
+    '/toc': '<article><a href="/one">第一章</a></article><article><a href="/two">第二章</a></article>',
+    '/one': '<p>春风吹过山谷，遠方燈火漸明。</p>',
+    '/two': '<p>山間清泉，流水无声。</p>',
+  }
+  if (!pages[path]) return res.writeHead(404).end()
+  res.end('<nav><button>下一页</button></nav><main aria-busy="true">加载中</main><script>setTimeout(()=>{const m=document.querySelector("main");m.removeAttribute("aria-busy");m.innerHTML=' + JSON.stringify(pages[path]) + '},850)</script>')
+})
+const bookSourceUrl = await listen(site)
+const source = {
+  bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
+  searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture', webViewDelayTime:80}),
+  ruleSearch: { bookList:'article', name:'span@text', bookUrl:'a@href' },
+  ruleBookInfo: { name:'h1@text', tocUrl:'.catalog@href' },
+  ruleToc: { chapterList:'article', chapterName:'a@text', chapterUrl:'a@href' },
+  ruleContent: { content:'p@text' },
+}
+const search = { key:'简体书名', bookSourceUrl }
+try {
+  for (const edition of ['absent','lite','full']) {
+    const renderer = new Renderer(10000, 4, undefined, undefined, undefined, edition)
+    const service = createRenderServer(renderer, 10000, key)
+    const endpoint = edition === 'absent' ? '' : await listen(service)
+    const port = createServer()
+    const reader = await listen(port)
+    port.close()
+    await once(port, 'close')
+    const child = spawn(resolve(process.env.READER_TEST_BIN), [], {cwd:scratch,env:{
+      ...process.env, SERVER_HOST:'127.0.0.1', SERVER_PORT:new URL(reader).port, SECURE:'false',
+      DATABASE_URL:'sqlite:storage/reader.db?mode=rwc', STORAGE_DIR:'storage', REMOTE_WEBVIEW_URL:endpoint,
+      CHAPTER_UPDATE_INTERVAL_HOURS:'0',
+    },stdio:['ignore','ignore','inherit']})
+    async function call(op, body, foreground) {
+      const response = await fetch(reader + '/reader3/' + op, {
+        method:'POST', headers:{'content-type':'application/json', ...(foreground && {'x-reader-operation':foreground})},
+        body:JSON.stringify(body),
+      })
+      const text = await response.text()
+      if (endpoint) assert.ok(!text.includes(endpoint))
+      assert.ok(!text.includes(key))
+      const payload = JSON.parse(text)
+      if (!payload.isSuccess) throw new Error(payload.errorMsg)
+      return payload.data
+    }
+    async function prompt(op, body, stage, cancel = false) {
+      const foreground = randomUUID()
+      const result = call(op, body, foreground).then(data=>({data}),error=>({error}))
+      let event
+      for (let i=0; i<90 && !event; i++) {
+        await delay(120)
+        event = await call('webviewPending', foreground)
+      }
+      if (!event) throw (await result).error ?? new Error('No pending prompt')
+      assert.equal(event.stage, stage)
+      assert.equal(event.origin, bookSourceUrl)
+      assert.equal(await call('webviewPending', randomUUID()), null)
+      const action = (action,input) => call('webviewVerification',{id:event.id,operation:event.operation,action,input})
+      assert.equal((await call('webviewVerification',{...event, operation:randomUUID(), action:'frame'})).status,'closed')
+      assert.equal((await action('frame')).status,'frame')
+      if (cancel) {
+        await action('cancel')
+        assert.match((await result).error.message,/取消/)
+        return
+      }
+      // Synthetic form, no real site or CAPTCHA.
+      assert.equal((await action('input',{kind:'key',key:'Enter',origin:event.origin})).status,'accepted')
+      assert.equal((await action('continue')).status,'accepted')
+      const outcome = await result
+      if (outcome.error) throw outcome.error
+      assert.equal((await action('frame')).status,'closed')
+      return outcome.data
+    }
+    try {
+      for (let i=0;i<100;i++) {
+        if (await fetch(reader+'/health').then(r=>r.ok,()=>false)) break
+        await delay(100)
+      }
+      if (edition === 'absent') await call('saveBookSource',source)
+      const saved = await call('getBookSource',{bookSourceUrl})
+      const pref = force=>call('webviewPreference',{bookSourceUrl,force})
+      assert.deepEqual(await pref(),{force:false,edition})
+      assert.deepEqual(await call('searchBook',search),[])
+      await pref(true)
+      hits = []
+      if (edition==='absent') {
+        await assert.rejects(call('searchBook',search),/WebView/)
+        assert.equal(hits.length,0)
+      } else {
+        challenge = true
+        await assert.rejects(call('searchBook',search),/验证/)
+        assert.equal(await call('webviewPending',randomUUID()),null)
+        hits = []
+        let books
+        if (edition==='lite') {
+          await assert.rejects(call('searchBook',search,randomUUID()),/验证/)
+          assert.equal(hits.length,1)
+          hits = []
+          challenge = false
+          books = await call('searchBook',search,randomUUID())
+        } else {
+          books = await prompt('searchBook',search,'search')
+        }
+        assert.deepEqual(hits.filter(h=>h[1]==='/search'),[['POST','/search','q=fixture']])
+        assert.equal(books[0].name,'简体书名與繁體書名')
+        const {bookUrl,bookRequestId} = books[0]
+        const book = await call('getBookInfo',{url:bookUrl,bookRequestId,bookSourceUrl},randomUUID())
+        assert.equal(book.tocUrl,bookSourceUrl+'/toc')
+        const list = await call('getChapterList',{bookUrl,bookSourceUrl,tocUrl:book.tocUrl,tocRequestId:book.tocRequestId,refresh:1},randomUUID())
+        assert.equal(list.length,2)
+        const chapter = i=>({bookUrl,bookSourceUrl,chapterUrl:list[i].url,chapterRequestId:list[i].chapterRequestId,refresh:1})
+        assert.match(await call('getBookContent',chapter(0),randomUUID()),/春风吹过山谷，遠方燈火漸明。/)
+        assert.match(await call('getBookContent',chapter(1),randomUUID()),/山間清泉，流水无声。/)
+        assert.equal(hits.filter(h=>h[1].startsWith('/accepted')).length,edition==='full'?1:0)
+        if (edition==='full') {
+          renew = true
+          await prompt('getBookContent',chapter(1),'chapter',true)
+          assert.match(await call('getBookContent',{...chapter(1),refresh:0}),/山間清泉/)
+          assert.match(await prompt('getBookContent',chapter(1),'chapter'),/山間清泉/)
+          renew = false
+          await call('saveBookSource',source)
+          await assert.rejects(call('getBookContent',chapter(0)),/验证/)
+        }
+      }
+      challenge = false
+      assert.deepEqual(await pref(false),{edition,force:false})
+      assert.deepEqual(await call('getBookSource',{bookSourceUrl}),saved)
+      assert.deepEqual(await call('searchBook',search),[])
+      console.log('PASS',edition,'follow/force/reset, source JSON and expected routing', hits.map(h=>h.slice(0,2)))
+    } finally {
+      if (child.exitCode===null) {child.kill();await once(child,'exit')}
+      await renderer.close()
+      service.close()
+    }
+  }
+} finally {
+  site.close()
+  await rm(scratch,{recursive:true,force:true})
+}

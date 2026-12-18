@@ -1,4 +1,5 @@
 import http from './http'
+import { observeOperation } from './foreground'
 import type { SearchBook } from '../types'
 import { appendAuthQueryParams } from '../utils/secureAccess'
 
@@ -31,7 +32,15 @@ export function searchBookMultiSSE(params: {
 
   appendAuthQueryParams(query)
 
-  return new EventSource(`/reader3/searchBookMultiSSE?${query.toString()}`)
+  const operation = observeOperation()
+  query.set('foreground', operation.id)
+  const source = new EventSource('/reader3/searchBookMultiSSE?' + query.toString())
+  const close = source.close.bind(source)
+  source.close = () => {
+    operation.stop()
+    close()
+  }
+  return source
 }
 
 export function exploreBook(params: {

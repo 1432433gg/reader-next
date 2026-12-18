@@ -28,6 +28,8 @@
       </button>
     </nav>
 
+    <SourceRouting v-if="expanded && source?.bookSourceUrl" :key="source.bookSourceUrl" :url="source.bookSourceUrl"
+      @edition="edition = $event" v-show="activeTab === 'overview'" />
     <div v-if="activeTab === 'overview'" class="overview-pane">
       <template v-if="overview && source">
         <div class="overview-grid">
@@ -100,7 +102,7 @@
         v-if="expanded && source"
         :key="source.bookSourceUrl"
         :source-url="source.bookSourceUrl"
-        :can-start="canVerify ?? false"
+        :can-start="edition === 'full' && !!canVerify"
       />
       <p v-else-if="expanded">请选择一个已保存的书源。</p>
     </div>
@@ -109,7 +111,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import SourceRouting from './SourceRouting.vue'
 import type { BookSource } from '../../types'
 import { getBookSourceOverview } from '../../utils/sourceSelection'
 import SourceVerificationPanel from './SourceVerificationPanel.vue'
@@ -137,6 +140,8 @@ const emit = defineEmits<{
   'import-local': []
 }>()
 
+const edition = ref('')
+watch(() => props.source?.bookSourceUrl, () => { edition.value = '' })
 const activeTab = computed({ get: () => props.activeTab || 'overview', set: (tab: TabKey) => emit('update:activeTab', tab) })
 const tabs: { key: TabKey; label: string }[] = [
   { key: 'overview', label: '概览' },

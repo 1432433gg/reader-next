@@ -8,6 +8,8 @@
     <SettingsDrawer v-model="appStore.showSettingsDrawer" />
     <LoginModal v-model="appStore.showLoginModal" />
     <SourceManager v-model="appStore.showSourceManager" />
+    <WebViewVerification v-if="currentPrompt" :key="currentPrompt.id" :request="currentPrompt"
+      :pending-attempt="currentPrompt.attempt" @cancel="currentPrompt = null" />
     <UserManager v-model="appStore.showUserManager" />
     <WebdavManager v-model="appStore.showWebdavManager" />
 
@@ -33,6 +35,8 @@ import { useRoute } from 'vue-router'
 import { useAppStore } from './stores/app'
 import { useReaderStore } from './stores/reader'
 import { applySystemTheme } from './utils/systemUi'
+import { currentPrompt } from './api/foreground'
+import WebViewVerification from './components/WebViewVerification.vue'
 import AppTopBar from './components/AppTopBar.vue'
 import AppBottomNav from './components/AppBottomNav.vue'
 import SettingsDrawer from './components/SettingsDrawer.vue'

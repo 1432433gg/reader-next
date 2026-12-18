@@ -1042,7 +1042,9 @@ export const useReaderStore = defineStore('reader', () => {
     lastServerProgressKey.value = nextKey
   }
 
-  async function fetchChapterContent(index: number, forceRefresh = false) {
+  let changedCatalog: BookChapter[] | undefined
+
+  async function fetchChapterContent(index: number, forceRefresh = false, background = false) {
     if (!book.value || !chapters.value[index]) return null
     const sessionId = bookSessionId.value
     const currentBook = { ...book.value }
@@ -1054,7 +1056,7 @@ export const useReaderStore = defineStore('reader', () => {
     }
 
     const isLocalTxt = isLocalTxtBook(currentBook)
-    const useBrowserCache = !isLocalTxt
+    const useBrowserCache = !isLocalTxt && changedCatalog !== chapters.value
     const cacheAddress: [string, string, string?] = [currentBook.bookUrl, chapter.url]
     if (chapter.chapterRequestId) cacheAddress.push(chapter.chapterRequestId)
     const browserCached = useBrowserCache
@@ -1076,6 +1078,7 @@ export const useReaderStore = defineStore('reader', () => {
     let chapterContent = ''
     try {
       chapterContent = await getBookContent({
+        ...(background && { background: true }),
         bookUrl: currentBook.bookUrl,
         chapterUrl: chapter.url,
         ...(chapter.chapterRequestId && { chapterRequestId: chapter.chapterRequestId }),
@@ -1186,7 +1189,7 @@ export const useReaderStore = defineStore('reader', () => {
     }
 
     try {
-      const res = await fetchChapterContent(index)
+      const res = await fetchChapterContent(index, false, true)
       if (!res || sessionId !== bookSessionId.value || chapters.value[index] !== chapter || !config.enablePreload) return
       preloadedContent.value.set(index, res)
     } catch { /* ignore */ }
@@ -1406,6 +1409,13 @@ export const useReaderStore = defineStore('reader', () => {
   return {
     book, bookSessionId, chapters, currentIndex, content, loading, chaptersLoading, loadError, retryLoad,
     currentChapter, hasNext, hasPrev, readingProgress,
+      invalidateRendering(origin: string) {
+        if (book.value?.origin === origin) {
+          preloadedContent.value.clear()
+          chapters.value = chapters.value.map(chapter => ({ ...chapter }))
+          changedCatalog = chapters.value
+        }
+      },
       loadBook, loadChapter, fetchChapterContent, setActiveChapterState, refreshContent, nextChapter, prevChapter, clear,
       chapterScrollProgress, setChapterScrollProgress,
       getPersistedReaderSession, restorePersistedSession,

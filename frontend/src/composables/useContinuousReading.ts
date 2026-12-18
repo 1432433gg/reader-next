@@ -51,13 +51,13 @@ export function useContinuousReading(
     continuousChapters.value = continuousChapters.value.filter((chapter) => chapter.index >= targetIndex)
   }
 
-  async function buildContinuousChapter(index: number, forceRefresh = false) {
+  async function buildContinuousChapter(index: number, forceRefresh = false, background = false) {
     const requestGeneration = generation
     const chapter = store.chapters[index]
     if (!chapter) return null
     let chapterContent: string | null
     try {
-      chapterContent = await store.fetchChapterContent(index, forceRefresh)
+      chapterContent = await store.fetchChapterContent(index, forceRefresh, background)
     } catch (error) {
       if (!isCurrent(requestGeneration)) return null
       throw error
@@ -119,7 +119,7 @@ export function useContinuousReading(
     if (nextIndex < 0) return
 
     void (async () => {
-      const next = await buildContinuousChapter(nextIndex)
+      const next = await buildContinuousChapter(nextIndex, false, true)
       if (!isCurrent(requestGeneration) || !next) return
       if (continuousChapters.value.some((chapter) => chapter.index === next.index)) return
       continuousChapters.value = [...continuousChapters.value, next]

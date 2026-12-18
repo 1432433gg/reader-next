@@ -1,12 +1,20 @@
 <template>
-  <dialog ref="dialog" class="verification-panel" :aria-labelledby="titleId" @cancel.prevent="cancel" @keydown.stop>
+  <dialog ref="dialog" class="verification-panel" :class="{ expanded }" :aria-labelledby="titleId" @cancel.prevent="cancel" @keydown.stop>
     <header>
       <h2 :id="titleId">书源验证</h2>
       <button type="button" aria-label="关闭验证" @click="cancel">×</button>
     </header>
     <p class="verification-origin">{{ origin }}</p>
-    <div
-      v-if="image"
+    <div class="verification-tools">
+      <button type="button" @click="expanded = !expanded">{{ expanded ? '退出全屏' : '全屏' }}</button>
+      <button type="button" aria-label="缩小" :disabled="zoom <= 1" @click="zoom -= .5">−</button>
+      <output>{{ zoom * 100 }}%</output>
+      <button type="button" aria-label="放大" :disabled="zoom >= 3" @click="zoom += .5">＋</button>
+      <button type="button" :disabled="completing" @click="refresh">刷新画面</button>
+    </div>
+    <div v-if="image" class="verification-scroll">
+      <div
+      :style="{ width: zoom * 100 + '%', touchAction: zoom > 1 ? 'pan-x pan-y' : 'none' }"
       ref="viewport"
       class="verification-viewport"
       tabindex="0"
@@ -18,6 +26,7 @@
       @keydown="key"
     >
       <img :src="image" alt="站点验证页面" draggable="false">
+    </div>
     </div>
     <p v-else role="status">{{ problem || '正在载入验证页面…' }}</p>
     <form v-if="image" class="verification-input" @submit.prevent="sendText">
@@ -59,7 +68,16 @@ const keys = new Set(['Enter', 'Backspace', 'Delete', 'ArrowDown', 'ArrowUp', 'A
 let controller: AbortController | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
 let start: { x: number; y: number } | null = null
+const zoom = ref(1)
+const expanded = ref(false)
 let busy = false
+
+function refresh() {
+  if (!controller || busy) return
+  clearTimeout(timer)
+  problem.value = ''
+  void frame(controller)
+}
 let waitingInputs = 0
 
 function open() {
@@ -158,7 +176,8 @@ function pointerUp(event: PointerEvent) {
   const dy = start.y - event.clientY
   start = null
   if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-    void act({ kind: 'scroll', ...point(event), dx, dy })
+    const scale = 390 / viewport.value!.getBoundingClientRect().width
+    void act({ kind: 'scroll', ...point(event), dx: Math.max(-1500, Math.min(1500, dx * scale)), dy: Math.max(-1500, Math.min(1500, dy * scale)) })
   } else {
     void act({ kind: event.pointerType === 'touch' ? 'tap' : 'click', ...point(event) })
   }
@@ -225,7 +244,12 @@ button { min-height: 44px; padding: .4rem .8rem; background: transparent; color:
 .verification-panel h2 { flex: 1; margin: 0; padding-left: 2.65rem; font-size: 1.2rem; }
 .verification-panel header button { min-width: 44px; border-color: transparent; font-size: 1.45rem; }
 .verification-origin { padding: .5rem; border-radius: .6rem; background: rgb(127 127 127 / .12); font-size: .9rem; }
-.verification-viewport { box-sizing: border-box; width: min(100%, calc((100dvh - 250px) * 390 / 620)); min-width: min(170px, 100%); aspect-ratio: 390 / 620; margin: .6rem auto; touch-action: none; user-select: none; }
+.verification-tools { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .3rem; }
+.verification-tools button { padding: .25rem .55rem; min-width: 44px; }
+.verification-panel.expanded { width: 100vw; height: 100dvh; max-width: 100vw; max-height: 100dvh; border-radius: 0; padding-top: max(.75rem, env(safe-area-inset-top)); }
+.verification-scroll { width: min(100%, max(180px, calc((100dvh - 330px) * 390 / 620))); max-height: max(180px, calc(100dvh - 330px)); margin: .6rem auto; overflow: auto; overscroll-behavior: contain; }
+.expanded .verification-scroll { width: min(100%, 780px); }
+.verification-viewport { box-sizing: border-box; aspect-ratio: 390 / 620; touch-action: none; user-select: none; }
 .verification-viewport img { display: block; width: 100%; height: 100%; border-radius: .55rem; }
 .verification-input { display: flex; align-items: center; gap: .25rem; }
 .verification-input input { flex: 1; min-width: 0; min-height: 40px; border: 1px solid var(--border-color, #aaa); padding: .4rem; border-radius: .6rem; color: inherit; background: transparent; font-size: 16px; }

@@ -510,7 +510,7 @@ impl BookService {
         }).await?;
         strip_render_options(&mut book.book_url);
         book.book_request_id = request_id.map(str::to_owned);
-        if book.book_request_id.is_none() {
+        if force || book.book_request_id.is_none() {
             if let Some(webview) = &self.remote_webview {
                 book.book_request_id = webview.remember_request(user_ns, &source.book_source_url, LinkRole::Book, &request_url).await?;
             }
@@ -877,6 +877,12 @@ impl BookService {
             let (res, content) = self.read_page(user_ns, source, spec, "chapter", force, |res| {
                 anyhow::ensure!(res.is_successful, "chapter content request returned HTTP {}", res.status);
                 let content = self.parser.try_content(source, &res.body, &res.url)?;
+                if rendered {
+                    let fragment = scraper::Html::parse_fragment(&content);
+                    let media = scraper::Selector::parse("img[src]").expect("image selector");
+                    anyhow::ensure!(fragment.root_element().text().any(|t| !t.trim().is_empty())
+                        || fragment.select(&media).next().is_some(), "书源正文规则未匹配到可读内容");
+                }
                 anyhow::ensure!(!content.trim().is_empty(), "书源未返回正文，请重试或更换书源");
                 Ok(((res, content), true))
             }).await?;
@@ -1045,11 +1051,20 @@ impl BookService {
         &self, user_ns: &str, book_url: &str, chapter_url: &str, request_id: Option<&str>,
     ) -> bool {
         let request_id = request_id.filter(|id| self.remote_webview.is_some() && *id != "http");
+        let force_source = if let Some(repo) = &self.sources {
+            match self.get_shelf_book(user_ns, book_url).await.ok().flatten() {
+                Some(book) if repo.webview_preference(user_ns, &book.origin, None).await.unwrap_or(false) => Some(book.origin),
+                _ => None,
+            }
+        } else { None };
         let _guard = self.cache_lock.lock().await;
         if request_id.is_none() && matches!(self.catalog_epoch(user_ns, &repair_encoded_url(book_url)).await, Ok(None)) {
             self.restore_legacy_chapter_cache(user_ns, book_url, chapter_url).await;
         }
-        let key = request_cache_key(chapter_url, request_id);
+        let mut key = request_cache_key(chapter_url, request_id);
+        if let Some(source) = force_source {
+            key.push_str(&format!("\0force:{}", md5_hex(&source)));
+        }
         self.cache.exists(user_ns, &md5_hex(book_url), &key).await
     }
 

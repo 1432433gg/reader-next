@@ -345,15 +345,20 @@ impl RemoteWebView {
         role: LinkRole,
         links: &[&str],
     ) -> Result<Vec<Option<String>>, AppError> {
+        let force = BookSourceRepo::new(self.pool.clone()).webview_preference(user, source, None).await?;
         let mut ids = Vec::new();
         let mut transaction = None;
         for link in links {
-            let Some((url, options)) = webview_link(link) else {
+            let Some((url, options)) = webview_link(link).or_else(|| force.then_some((*link, ""))) else {
                 ids.push(None);
                 continue;
             };
             let scope = role.key(source, url);
-            let id = md5_hex(&format!("{scope}\0{options}"));
+            let id = if force {
+                md5_hex(&format!("force\0{user}\0{scope}\0{options}"))
+            } else {
+                md5_hex(&format!("{scope}\0{options}"))
+            };
             let name = format!("{scope}-{id}");
             let json =
                 serde_json::to_string(options).map_err(|err| AppError::Internal(err.into()))?;
@@ -436,7 +441,7 @@ impl RemoteWebView {
         })?;
         let options: String =
             serde_json::from_str(&json).map_err(|err| AppError::Internal(err.into()))?;
-        Ok(format!("{url},{options}"))
+        Ok(if options.is_empty() { url.to_owned() } else { format!("{url},{options}") })
     }
 }
 

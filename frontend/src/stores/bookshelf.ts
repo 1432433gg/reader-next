@@ -427,6 +427,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     fetchGroups, saveGroup, removeGroup,
     searchResults, isSearching, searchKey,
     searchScope, searchGroup, searchSourceUrl, startSearch, clearSearch, isSearchMode,
+    invalidateSearch() { searchCache.value = [] },
     persistSearchPreferences, getCachedSearchResults, cacheSearchResults,
     editMode,
     selectedBookUrls, toggleSelection, selectAll, clearSelection,

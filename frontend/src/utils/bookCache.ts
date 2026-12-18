@@ -10,6 +10,7 @@ export interface CacheProgress {
 
 export async function resolveBookChapters(book: Book) {
   return getChapterList({
+    background: true,
     bookUrl: book.bookUrl,
     ...(book.bookRequestId && { bookRequestId: book.bookRequestId }),
     ...(book.tocUrl && { tocUrl: book.tocUrl }),
@@ -36,6 +37,7 @@ export async function cacheBookToBrowser(params: {
       break
     }
     const content = await getBookContent({
+      background: true,
       bookUrl: params.book.bookUrl,
       chapterUrl: chapter.url,
       ...(chapter.chapterRequestId && { chapterRequestId: chapter.chapterRequestId }),

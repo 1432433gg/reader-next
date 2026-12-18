@@ -1,4 +1,5 @@
 import http from './http'
+import { foregroundPost } from './foreground'
 import type { Book, BookChapter, BookGroup, ChapterUpdateStatus } from '../types'
 
 export function getBookshelf() {
@@ -75,7 +76,7 @@ export function deleteBooks(books: Partial<Book>[]) {
 }
 
 export function getBookInfo(url: string, origin?: string, bookRequestId?: string) {
-  return http.post<Book>('/getBookInfo', { url, bookSourceUrl: origin, bookRequestId }).then((r) => r.data)
+  return foregroundPost<Book>('/getBookInfo', { url, bookSourceUrl: origin, bookRequestId })
 }
 
 export function getChapterList(params: {
@@ -85,8 +86,10 @@ export function getChapterList(params: {
   tocRequestId?: string
   bookSourceUrl?: string
   refresh?: number
+  background?: boolean
 }) {
-  return http.post<BookChapter[]>('/getChapterList', params).then((r) => r.data)
+  const { background, ...request } = params
+  return foregroundPost<BookChapter[]>('/getChapterList', request, background)
 }
 
 export function getBookContent(params: {
@@ -97,8 +100,10 @@ export function getBookContent(params: {
   bookSourceUrl?: string
   index?: number
   refresh?: number
+  background?: boolean
 }) {
-  return http.post<string>('/getBookContent', params).then((r) => r.data)
+  const { background, ...request } = params
+  return foregroundPost<string>('/getBookContent', request, background)
 }
 
 export function saveBookProgress(params: {
