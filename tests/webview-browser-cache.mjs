@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { stripTypeScriptTypes } from "node:module";
+import { build } from "../frontend/node_modules/vite/dist/node/index.js";
 import { once } from "node:events";
 import { dirname, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const rendererRoot = resolve(dirname(process.env.WEBVIEW_TEST_ENTRY), "../..");
 const { chromium } = await import(pathToFileURL(resolve(rendererRoot, "node_modules/playwright/index.mjs")));
-const moduleSource = stripTypeScriptTypes(await readFile(new URL("../frontend/src/utils/browserCache.ts", import.meta.url), "utf8"));
+// Resolve the same locked dependencies as the production frontend.
+const bundle = await build({
+  configFile: false, logLevel: "error",
+  build: { write: false, lib: {
+    entry: fileURLToPath(new URL("../frontend/src/utils/browserCache.ts", import.meta.url)), formats: ["es"],
+  } },
+});
+const moduleSource = (Array.isArray(bundle) ? bundle[0] : bundle).output[0].code;
 const server = createServer((req, res) => {
   if (req.url === "/cache.mjs") {
     res.setHeader("content-type", "text/javascript");
@@ -33,6 +39,7 @@ try {
     const chapter = { bookUrl, chapterUrl, content: "old ordinary text" };
     await cache.setBrowserCachedChapter(chapter);
     const before = [
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl),
       await cache.getBrowserCachedChapter(bookUrl, chapterUrl, "http"),
       await cache.getBrowserCachedChapter(bookUrl, chapterUrl, "render-request"),
       await cache.countBrowserBookCache(bookUrl, rendered),
@@ -46,15 +53,26 @@ try {
       await cache.countBrowserBookCache(bookUrl, plain),
       (await cache.listBrowserCacheSummary())[0].cachedChapterCount,
     ];
+    const proof = { source: "https://fixture.invalid", title: "" };
+    const id = cache.plainFollowId(proof.source, chapterUrl);
+    const upgraded = [
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl, id, { ...proof, source: "https://other.invalid" }),
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl, id, { ...proof, title: "different" }),
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl, id, proof),
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl, "http", proof),
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl, id),
+      await cache.getBrowserCachedChapter(bookUrl, chapterUrl),
+    ];
     await cache.deleteBrowserBookCache(bookUrl);
-    return { before, after, remaining: await cache.countBrowserBookCache(bookUrl) };
+    return { before, after, upgraded, remaining: await cache.countBrowserBookCache(bookUrl) };
   });
   assert.deepEqual(actual, {
-    before: ["old ordinary text", null, 0],
+    before: ["old ordinary text", null, null, 0],
     after: ["rendered text", "refreshed ordinary text", 1, 1, 1],
+    upgraded: [null, null, "refreshed ordinary text", "refreshed ordinary text", "refreshed ordinary text", null],
     remaining: 0,
   });
-  console.log("PASS Chromium IndexedDB isolates both routes and preserves the ordinary cache key");
+  console.log("PASS Chromium IndexedDB isolates both routes and migrates only verified ordinary entries");
 } finally {
   await browser.close();
   if (server.listening) await new Promise((done, fail) => server.close(error => error ? fail(error) : done()));

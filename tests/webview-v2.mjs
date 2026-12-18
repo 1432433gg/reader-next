@@ -22,6 +22,7 @@ async function listen(server, host = '127.0.0.1') {
 }
 
 let challenge = false
+let emptyTag
 let renew = false
 let hits = []
 const site = createServer(async (req, res) => {
@@ -39,6 +40,9 @@ const site = createServer(async (req, res) => {
     res.setHeader('set-cookie', 'fixture=yes; Path=/; HttpOnly')
   }
   const path = req.url.replace('/accepted', '').split('?')[0]
+  if (path === '/search' && emptyTag) {
+    return res.end(`<main><${emptyTag}>没有找到相关书籍</${emptyTag}></main>`)
+  }
   const pages = {
     '/search': '<article><span>简体书名與繁體書名</span><a href="/book">详情</a></article>',
     '/book': '<h1>简体书名與繁體書名</h1><a class="catalog" href="/toc">目录</a>',
@@ -133,6 +137,14 @@ try {
         await assert.rejects(call('searchBook',search),/WebView/)
         assert.equal(hits.length,0)
       } else {
+        for (const tag of ['h2','div']) {
+          emptyTag = tag
+          hits = []
+          assert.deepEqual(await call('searchBook',search,randomUUID()),[])
+          assert.deepEqual(hits.filter(h=>h[1]==='/search'),[['POST','/search','q=fixture']])
+          console.log('PASS',edition,tag,'没有找到相关书籍, empty Reader list, one POST')
+        }
+        emptyTag = undefined
         challenge = true
         await assert.rejects(call('searchBook',search),/验证/)
         assert.equal(await call('webviewPending',randomUUID()),null)

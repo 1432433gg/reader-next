@@ -104,6 +104,9 @@ export function plainFollowId(source: string, chapter: string) {
 }
 
 export async function getBrowserCachedChapter(bookUrl: string, chapterUrl: string, chapterRequestId?: string, legacy?: LegacyRead) {
+  // An old catalog is not proof that its unscoped browser row belongs to the
+  // active reader. A miss still permits Reader's server-side cache lookup.
+  if (chapterRequestId === 'http' && !legacy) return null
   // A restored v1 session may still refer to a chapter already migrated.
   const plain = legacy && plainFollowId(legacy.source, chapterUrl)
   const id = chapterRequestId === 'http' && plain ? plain : chapterRequestId
