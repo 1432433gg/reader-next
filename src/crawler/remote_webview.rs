@@ -76,6 +76,11 @@ pub enum LinkRole {
 }
 
 impl LinkRole {
+    pub(crate) fn plain_chapter_id(user: &str, source: &str, url: &str) -> String {
+        let scope = Self::Chapter.key(source, url);
+        md5_hex(&format!("follow\0{user}\0{scope}\0"))
+    }
+
     fn key(self, source: &str, url: &str) -> String {
         let scope = match self {
             Self::Book => "book",
@@ -362,6 +367,8 @@ impl RemoteWebView {
             let scope = role.key(source, url);
             let id = if force {
                 md5_hex(&format!("force\0{user}\0{scope}\0{options}"))
+            } else if scoped_chapter && options.is_empty() {
+                LinkRole::plain_chapter_id(user, source, url)
             } else if user == "default" && !options.is_empty() {
                 // Continue reading the existing single-user rendered caches.
                 md5_hex(&format!("{scope}\0{options}"))

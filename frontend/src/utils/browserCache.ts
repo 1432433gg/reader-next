@@ -1,4 +1,5 @@
 import type { BookChapter } from '../types'
+import { md5 } from 'js-md5'
 
 const DB_NAME = 'reader-browser-cache'
 const DB_VERSION = 1
@@ -87,11 +88,36 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   })
 }
 
-export async function getBrowserCachedChapter(bookUrl: string, chapterUrl: string, chapterRequestId?: string) {
-  return withStore('readonly', async (store) => {
-    const result = await requestToPromise(store.get(cacheKey(bookUrl, chapterUrl, chapterRequestId)))
-    const record = result as BrowserChapterCacheRecord | undefined
-    return record?.content || null
+interface LegacyRead {
+  source: string
+  title: string
+}
+
+// Mirror LinkRole::Chapter for a plain, single-user follow request only.
+// This is an identity comparison, never an authentication credential.
+export function plainFollowId(source: string, chapter: string) {
+  const url = /%3[fFdD]|%26/.test(chapter)
+    ? chapter.replace(/%3f/ig, '?').replace(/%26/g, '&').replace(/%3d/ig, '=').replace(/%23/g, '#')
+    : chapter
+  const scope = 'webview-request-chapter-' + md5(source.trim() + '\0' + url.trim())
+  return md5('follow\0default\0' + scope + '\0')
+}
+
+export async function getBrowserCachedChapter(bookUrl: string, chapterUrl: string, chapterRequestId?: string, legacy?: LegacyRead) {
+  // A restored v1 session may still refer to a chapter already migrated.
+  const plain = legacy && plainFollowId(legacy.source, chapterUrl)
+  const id = chapterRequestId === 'http' && plain ? plain : chapterRequestId
+  const key = cacheKey(bookUrl, chapterUrl, id)
+  const migrate = legacy && id === plain
+  return withStore(migrate ? 'readwrite' : 'readonly', async (store) => {
+    const record: BrowserChapterCacheRecord | undefined = await requestToPromise(store.get(key))
+    if (record || !migrate) return record?.content || null
+    const old: BrowserChapterCacheRecord | undefined = await requestToPromise(store.get(cacheKey(bookUrl, chapterUrl)))
+    if (!old?.content.trim() || old.bookUrl !== bookUrl || old.chapterUrl !== chapterUrl ||
+        old.chapterTitle !== legacy.title) return null
+    await requestToPromise(store.put({ ...old, key }))
+    await requestToPromise(store.delete(old.key))
+    return old.content
   })
 }
 

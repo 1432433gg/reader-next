@@ -1057,8 +1057,18 @@ export const useReaderStore = defineStore('reader', () => {
 
     const isLocalTxt = isLocalTxtBook(currentBook)
     const useBrowserCache = !isLocalTxt && changedCatalog !== chapters.value
-    const cacheAddress: [string, string, string?] = [currentBook.bookUrl, chapter.url]
+    const cacheAddress: Parameters<typeof getBrowserCachedChapter> = [currentBook.bookUrl, chapter.url]
     if (chapter.chapterRequestId) cacheAddress.push(chapter.chapterRequestId)
+    // Old IndexedDB rows had no account or source. Only the default reader's
+    // unambiguous, source-qualified reading history can authorize an upgrade.
+    if (chapter.chapterRequestId && currentBook.origin &&
+        !appStore.isSecureMode && !appStore.userInfo && !localStorage.getItem('accessToken') &&
+        isChapterRead(index)) {
+      const expected = buildReadChapterKey(index, chapter, currentBook)
+      const conflict = Array.from(readChapterKeys.value).some(key =>
+        key !== expected && key.endsWith('::' + chapter.url))
+      if (!conflict) cacheAddress.push({ source: currentBook.origin, title: chapter.title })
+    }
     const browserCached = useBrowserCache
       ? await getBrowserCachedChapter(...cacheAddress).catch(() => null)
       : null

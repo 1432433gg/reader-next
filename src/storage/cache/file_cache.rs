@@ -65,6 +65,32 @@ impl FileCache {
         path.exists()
     }
 
+    /// Called under BookService's cache lock. Only visit files actually cached
+    /// for this book, even if its catalog contains thousands of chapters.
+    pub async fn rekey_chapters(
+        &self,
+        user_ns: &str,
+        book_key: &str,
+        keys: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let mut entries = match fs::read_dir(self.book_path(user_ns, book_key)).await {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let Some(key) = path.file_name().and_then(|name| name.to_str()).and_then(|name| keys.get(name)) else {
+                continue;
+            };
+            let target = self.chapter_path(user_ns, book_key, key);
+            if !fs::try_exists(&target).await? {
+                fs::rename(&path, target).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove all cache for a book (delete the book's cache directory)
     pub async fn remove_book(&self, user_ns: &str, book_key: &str) -> anyhow::Result<bool> {
         let path = self.book_path(user_ns, book_key);

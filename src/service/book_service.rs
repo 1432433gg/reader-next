@@ -618,7 +618,7 @@ impl BookService {
             None
         };
         let force = self.preference(user_ns, source, None).await?;
-        let cache_key = source_cache_key(source, toc_url, effective_id, force);
+        let mut cache_key = source_cache_key(source, toc_url, effective_id, force);
         let (owner, epoch) = {
             let _guard = self.cache_lock.lock().await;
             let owner = match book_url.filter(|url| !url.trim().is_empty()) {
@@ -626,6 +626,16 @@ impl BookService {
                 None => self.catalog_owner(user_ns, &cache_key).await?,
             };
             if let Some(url) = owner.as_deref() {
+                if !force && self.remote_webview.is_some() {
+                    if let Some(book) = self.get_shelf_book(user_ns, url).await? {
+                        if normalize_source_url(&book.origin) != normalize_source_url(&source.book_source_url) {
+                            // A different source may reuse both the book and catalog URLs.
+                            cache_key.push_str(&format!("\0source:{}", md5_hex(&source.book_source_url)));
+                        } else if book.toc_url.as_deref().filter(|s| !s.is_empty()).unwrap_or(url) == toc_url {
+                            self.upgrade_plain_catalog(user_ns, source, url, &cache_key).await?;
+                        }
+                    }
+                }
                 let _ = self.record_catalog_owner(user_ns, &cache_key, url).await;
             }
             let epoch = if let Some(url) = &owner {
@@ -679,6 +689,31 @@ impl BookService {
             let _ = self.write_catalog(&self.chapter_list_cache_path(user_ns, &cache_key), &chapters).await;
         }
         Ok(chapters)
+    }
+
+    // Run under the same cache lock as catalog replacement and deletion. Only
+    // the user's shelf and its pre-existing book-owned catalog prove ownership.
+    // Never promote a shared URL-only catalog or assume a rendered link is plain.
+    async fn upgrade_plain_catalog(
+        &self, user: &str, source: &BookSource, book: &str, key: &str,
+    ) -> Result<(), AppError> {
+        let Some(webview) = &self.remote_webview else { return Ok(()) };
+        let path = self.book_catalog_path(user, book, key);
+        let Ok(Some(mut previous)) = self.read_catalog(&path).await else { return Ok(()) };
+        let plain = |chapter: &BookChapter| chapter.chapter_request_id.as_deref() == Some("http");
+        let links: Vec<_> = previous.iter().filter(|ch| plain(ch)).map(|ch| ch.url.as_str()).collect();
+        if links.is_empty() { return Ok(()) }
+        let origin = &source.book_source_url;
+        let ids = webview.remember_requests(user, origin, LinkRole::Chapter, &links).await?;
+        let mut keys = HashMap::new();
+        for (chapter, id) in previous.iter_mut().filter(|ch| plain(ch)).zip(ids) {
+            let Some(id) = id else { return Ok(()) };
+            if id != LinkRole::plain_chapter_id(user, origin, &chapter.url) { return Ok(()) }
+            keys.insert(format!("{}.txt", md5_hex(&chapter.url)), request_cache_key(&chapter.url, Some(&id)));
+            chapter.chapter_request_id = Some(id);
+        }
+        self.cache.rekey_chapters(user, &md5_hex(book), &keys).await?;
+        self.write_catalog(&path, &previous).await
     }
 
     async fn read_catalog_pages<F>(
@@ -833,7 +868,22 @@ impl BookService {
             request_id.filter(|id| *id != "http").or(inline_request.as_deref())
         } else { None };
         let force = self.preference(user_ns, source, None).await?;
-        let cache_key = source_cache_key(source, chapter_url, effective_id, force);
+        // A restored client can send "http" after a catalog was upgraded.
+        // Never use another saved source's old file for that request.
+        let mut restored_id = None;
+        if !force && effective_id.is_none() && self.remote_webview.is_some() {
+            if let Some(book) = self.get_shelf_book(user_ns, book_url).await? {
+                if normalize_source_url(&book.origin) != normalize_source_url(&source.book_source_url) {
+                    restored_id = Some(LinkRole::plain_chapter_id(user_ns, &source.book_source_url, chapter_url));
+                } else if request_id == Some("http") {
+                    let id = LinkRole::plain_chapter_id(user_ns, &source.book_source_url, chapter_url);
+                    if self.cache.exists(user_ns, &md5_hex(book_url), &request_cache_key(chapter_url, Some(&id))).await {
+                        restored_id = Some(id);
+                    }
+                }
+            }
+        }
+        let cache_key = source_cache_key(source, chapter_url, effective_id.or(restored_id.as_deref()), force);
         let book_key = md5_hex(book_url);
         tracing::debug!(
             "get_content called, chapter_url={}, book_key={}",
@@ -845,7 +895,7 @@ impl BookService {
             let _guard = self.cache_lock.lock().await;
             let epoch = self.catalog_epoch(user_ns, &owner).await?;
             if !refresh {
-                if !force && effective_id.is_none() && epoch.is_none() {
+                if !force && effective_id.is_none() && restored_id.is_none() && epoch.is_none() {
                     self.restore_legacy_chapter_cache(user_ns, book_url, chapter_url).await;
                 }
                 if let Ok(Some(cached)) = self.cache.get(user_ns, &book_key, &cache_key).await {

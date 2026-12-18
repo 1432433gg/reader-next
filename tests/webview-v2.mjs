@@ -47,13 +47,16 @@ const site = createServer(async (req, res) => {
     '/two': '<p>山間清泉，流水无声。</p>',
   }
   if (!pages[path]) return res.writeHead(404).end()
-  res.end('<nav><button>下一页</button></nav><main aria-busy="true">加载中</main><script>setTimeout(()=>{const m=document.querySelector("main");m.removeAttribute("aria-busy");m.innerHTML=' + JSON.stringify(pages[path]) + '},850)</script>')
+  const banner = path === '/one'
+    ? '<a href="/promo"><img width="48" height="28" src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E"></a>'
+    : '<a href="/promo">广告</a>'
+  res.end('<nav><button>下一页</button></nav><main>' + banner + '<div id="results">加载中…</div></main><script>setTimeout(()=>{document.querySelector("#results").innerHTML=' + JSON.stringify(pages[path]) + '},1800)</script>')
 })
 const tunnel = process.env.WEBVIEW_TEST_TUNNEL
 const bookSourceUrl = await listen(site, tunnel ? '192.0.2.1' : '127.0.0.1')
 const source = {
   bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
-  searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture', webViewDelayTime:80}),
+  searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture'}),
   ruleSearch: { bookList:'article', name:'span@text', bookUrl:'a@href' },
   ruleBookInfo: { name:'h1@text', tocUrl:'.catalog@href' },
   ruleToc: { chapterList:'article', chapterName:'a@text', chapterUrl:'a@href' },
@@ -147,6 +150,7 @@ try {
         assert.deepEqual(hits.filter(h=>h[1]==='/search'),[['POST','/search','q=fixture']])
         assert.equal(books[0].name,'简体书名與繁體書名')
         const {bookUrl,bookRequestId} = books[0]
+        assert.equal(bookUrl,bookSourceUrl+'/book')
         assert.ok(bookRequestId && bookRequestId !== 'http')
         const book = await call('getBookInfo',{url:bookUrl,bookRequestId,bookSourceUrl},randomUUID())
         assert.equal(book.tocUrl,bookSourceUrl+'/toc')
@@ -154,6 +158,8 @@ try {
         assert.equal(list.length,2)
         const chapter = i=>({bookUrl,bookSourceUrl,chapterUrl:list[i].url,chapterRequestId:list[i].chapterRequestId,refresh:1})
         assert.match(await call('getBookContent',chapter(0),randomUUID()),/春风吹过山谷，遠方燈火漸明。/)
+        assert.equal(hits.filter(h=>h[1]==='/one').length,1)
+        console.log('PASS',edition,'1800 ms, wait=0, one search POST, /book, 简体书名與繁體書名, one GET, 春风吹过山谷，遠方燈火漸明。')
         assert.match(await call('getBookContent',chapter(1),randomUUID()),/山間清泉，流水无声。/)
         assert.equal(hits.filter(h=>h[1].startsWith('/accepted')).length,edition==='full'?1:0)
         await call('saveBook',{...book,origin:bookSourceUrl,durChapterIndex:1,durChapterPos:42})
