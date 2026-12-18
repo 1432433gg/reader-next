@@ -152,6 +152,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/reader3/startWorkspaceVerification", post(handlers::start_workspace_verification))
         .route("/reader3/workspaceVerificationStatus", post(handlers::workspace_verification_status))
+        .route("/reader3/webviewPending", post(handlers::webview_pending))
+        .route("/reader3/webviewPreference", post(handlers::webview_preference))
         .route("/reader3/webviewVerification", post(handlers::webview_verification_action))
         .route(
             "/reader3/deleteBookCache",

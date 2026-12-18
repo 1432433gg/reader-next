@@ -16,11 +16,12 @@ const targetRequests = [];
 const renderedPaths = [];
 const renderer = new Renderer(8000, 3);
 const service = createRenderServer({
+  edition: "full",
   render(input, signal) {
     renderedPaths.push(input.url.pathname);
     return renderer.render(input, signal);
   },
-}, 8000);
+}, 8000, process.env.WEBVIEW_INTERACTIVE_TOKEN);
 
 function row(path, marked) {
   const link = marked ? path + ',{&quot;webView&quot;:true}' : path;

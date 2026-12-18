@@ -198,6 +198,7 @@ pub struct CacheBookRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct SearchBookMultiSseRequest {
+    foreground: Option<String>,
     key: Option<String>,
     #[serde(rename = "bookSourceUrl")]
     book_source_url: Option<String>,
@@ -267,11 +268,15 @@ pub struct SetBookSourceRequest {
 }
 
 pub async fn search_book(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     auth: AuthContext,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SearchBookRequest>,
     body: axum::body::Bytes,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    if let Some(id) = headers.get("x-reader-operation").and_then(|v| v.to_str().ok()) {
+        std::sync::Arc::make_mut(&mut state.book_service).set_foreground(id);
+    }
     let user_ns = state
         .user_service
         .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -851,11 +856,15 @@ pub async fn explore_book_global(
 }
 
 pub async fn get_book_info(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     auth: AuthContext,
+    headers: axum::http::HeaderMap,
     Query(q): Query<BookInfoRequest>,
     body: axum::body::Bytes,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    if let Some(id) = headers.get("x-reader-operation").and_then(|v| v.to_str().ok()) {
+        std::sync::Arc::make_mut(&mut state.book_service).set_foreground(id);
+    }
     let user_ns = state
         .user_service
         .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -956,11 +965,15 @@ pub async fn get_book_info(
 }
 
 pub async fn get_chapter_list(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     auth: AuthContext,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ChapterListRequest>,
     body: axum::body::Bytes,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    if let Some(id) = headers.get("x-reader-operation").and_then(|v| v.to_str().ok()) {
+        std::sync::Arc::make_mut(&mut state.book_service).set_foreground(id);
+    }
     let user_ns = state
         .user_service
         .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -1101,12 +1114,37 @@ pub async fn get_chapter_list(
     )))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebviewPreference {
+    book_source_url: String,
+    force: Option<bool>,
+}
+
+pub async fn webview_preference(
+    State(state): State<AppState>, auth: AuthContext, Json(req): Json<WebviewPreference>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let user = state.user_service.resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns()).await?;
+    let source = state.book_source_service.get(&user, &req.book_source_url).await?
+        .ok_or_else(|| AppError::NotFound("未找到已保存的书源".into()))?;
+    let force = state.book_service.preference(&user, &source, req.force).await?;
+    let edition = state.book_service.edition().await;
+    Ok(Json(ApiResponse::ok(serde_json::json!({ "force": force, "edition": edition }))))
+}
+
+pub async fn webview_pending(
+    State(state): State<AppState>, auth: AuthContext, Json(id): Json<String>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    let user = state.user_service.resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns()).await?;
+    Ok(Json(ApiResponse::ok(state.book_service.pending(&user, &id).unwrap_or(Value::Null))))
+}
+
 pub async fn webview_verification_action(
     State(state): State<AppState>,
     auth: AuthContext,
     Json(action): Json<SessionAction>,
 ) -> Result<Json<ApiResponse<SessionReply>>, AppError> {
-    let user = workspace_verification_user(&state, &auth).await?;
+    let user = state.user_service.resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns()).await?;
     let reply = state.book_service.verification_action(&user, action).await?;
     Ok(Json(ApiResponse::ok(reply)))
 }
@@ -1176,11 +1214,15 @@ pub async fn start_workspace_verification(
 }
 
 pub async fn get_book_content(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     auth: AuthContext,
+    headers: axum::http::HeaderMap,
     Query(q): Query<BookContentRequest>,
     body: axum::body::Bytes,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    if let Some(id) = headers.get("x-reader-operation").and_then(|v| v.to_str().ok()) {
+        std::sync::Arc::make_mut(&mut state.book_service).set_foreground(id);
+    }
     let user_ns = state
         .user_service
         .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -2345,10 +2387,13 @@ pub async fn cache_book_sse(
 }
 
 pub async fn search_book_multi_sse(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     auth: AuthContext,
     Query(q): Query<SearchBookMultiSseRequest>,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, AppError> {
+    if let Some(id) = &q.foreground {
+        std::sync::Arc::make_mut(&mut state.book_service).set_foreground(id);
+    }
     let user_ns = state
         .user_service
         .resolve_user_ns_with_override(auth.access_token(), auth.secure_key(), auth.user_ns())
@@ -2477,13 +2522,13 @@ pub async fn search_book_multi_sse(
                     Ok((cur_idx, _source_name, Err(e))) => {
                         last_idx = cur_idx;
                         if let AppError::Upstream(message) = &e {
-                            if message.starts_with("站点") || message.starts_with("WebView") {
+                            if message.starts_with("站点") || message.starts_with("WebView") || message.contains("书源验证") {
                                 let label = if matches!(
                                     message.as_str(),
                                     WEBVIEW_EMPTY_DOCUMENT | WEBVIEW_DOCUMENT_FAILED | WEBVIEW_RENDER_TIMEOUT
                                 ) {
                                     message.as_str()
-                                } else if message.starts_with("WebView") {
+                                } else if message.starts_with("WebView service") {
                                     "WebView 渲染未完成"
                                 } else {
                                     message.as_str()

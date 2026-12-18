@@ -18,7 +18,7 @@ use sqlx::SqlitePool;
 use std::{collections::BTreeMap, time::Duration};
 use url::Url;
 
-pub(crate) const VERIFICATION_REQUIRED: &str = "站点要求验证，请在书源工作区打开验证调试";
+pub(crate) const VERIFICATION_REQUIRED: &str = "站点要求验证，请使用 Full 版在前台继续";
 pub(crate) const WEBVIEW_EMPTY_DOCUMENT: &str = "WebView 收到空白页面，请稍后重试或在浏览器中检查书源页面";
 pub(crate) const WEBVIEW_DOCUMENT_FAILED: &str = "WebView 无法读取页面，请重试或检查 WebView 服务日志";
 pub(crate) const WEBVIEW_RENDER_TIMEOUT: &str = "WebView 等待页面加载超时，请稍后重试";
@@ -100,6 +100,7 @@ struct RenderRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     js_source: Option<&'a str>,
     wait_ms: u64,
+    purpose: &'static str,
 }
 
 impl RemoteWebView {
@@ -137,21 +138,29 @@ impl RemoteWebView {
         })
     }
 
-    pub async fn fetch(&self, req: &RequestSpec) -> anyhow::Result<FetchResponse> {
-        let response = self.send_render(req, self.client.post(self.endpoint.clone())).await?;
-        Self::read_document(response, Some(&req.url)).await
+    pub async fn capabilities(&self) -> anyhow::Result<(&'static str, Duration)> {
+        let reply = self.private_request("/capabilities")?.timeout(Duration::from_secs(5))
+            .send().await.map_err(|_| anyhow!("WebView 服务无法连接"))?;
+        ensure!(reply.status() == StatusCode::OK, "WebView 服务密钥不一致或版本不兼容");
+        let data = reply.json::<serde_json::Value>().await.map_err(|_| anyhow!("WebView 能力响应无效"))?;
+        let timeout = data["timeout_ms"].as_u64().filter(|n| (1..=120_000).contains(n))
+            .ok_or_else(|| anyhow!("WebView 超时配置无效"))?;
+        ensure!(data["version"] == 2, "WebView 版本不兼容");
+        let edition = match data["edition"].as_str() {
+            Some("lite") => "lite",
+            Some("full") => "full",
+            _ => anyhow::bail!("WebView 版本无法识别"),
+        };
+        Ok((edition, Duration::from_millis(timeout + 5000)))
     }
 
-    pub async fn fetch_for_source(&self, req: &RequestSpec, user: &str, source: &BookSource) -> anyhow::Result<FetchResponse> {
-        if self.verification.token.is_none() {
-            return self.fetch(req).await;
-        }
-        let Some(scope) = self.saved_scope(user, source).await? else { return self.fetch(req).await };
-        let request = scope.attach(self.private_request("/verification/render")?);
-        let response = self.send_render(req, request).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return self.fetch(req).await;
-        }
+    pub async fn fetch_for_source(&self, req: &RequestSpec, user: &str, source: &BookSource, purpose: &'static str) -> anyhow::Result<FetchResponse> {
+        let request = match self.saved_scope(user, source).await? {
+            Some(scope) => scope.attach(self.private_request("/verification/render")?),
+            None => self.private_request("/render.html")?,
+        };
+        let (_, budget) = self.capabilities().await?;
+        let response = self.send_render(req, request.timeout(budget), purpose).await?;
         Self::read_document(response, Some(&req.url)).await
     }
 
@@ -159,7 +168,7 @@ impl RemoteWebView {
         if self.verification.token.is_none() { return Ok(false); }
         let Some(scope) = self.saved_scope(user, source).await? else { return Ok(false) };
         let response = scope.attach(self.private_request("/verification/status")?)
-            .send().await.map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))?;
+            .send().await.map_err(|e| anyhow!("WebView 服务请求失败：{}", if e.is_timeout() { "等待超时" } else { "请检查服务连接" }))?;
         if response.status() == StatusCode::NOT_FOUND { return Ok(false); }
         ensure!(response.status().is_success(), "书源验证暂时不可用");
         Ok(response.json::<serde_json::Value>().await?["active"].as_bool() == Some(true))
@@ -173,7 +182,7 @@ impl RemoteWebView {
         Ok(self)
     }
 
-    async fn send_render(&self, req: &RequestSpec, request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    async fn send_render(&self, req: &RequestSpec, request: reqwest::RequestBuilder, purpose: &'static str) -> anyhow::Result<reqwest::Response> {
         let mut headers = req
             .headers
             .iter()
@@ -196,14 +205,17 @@ impl RemoteWebView {
             body,
             js_source: req.web_js.as_deref(),
             wait_ms: req.web_view_delay_time,
+            purpose,
         };
         request.json(&payload).send().await
-            .map_err(|e| anyhow!("WebView service request failed: {}", e.without_url()))
+            .map_err(|e| anyhow!("WebView 服务请求失败：{}", if e.is_timeout() { "等待超时" } else { "请检查服务连接" }))
     }
 
-    pub(super) async fn begin_workspace(&self, req: &RequestSpec, scope: &SourceScope) -> anyhow::Result<RenderOutcome> {
+    pub(super) async fn begin_workspace(&self, req: &RequestSpec, scope: &SourceScope, purpose: &'static str) -> anyhow::Result<RenderOutcome> {
         let request = scope.attach(self.private_request("/verification/start")?);
-        let response = self.send_render(req, request).await?;
+        let (edition, budget) = self.capabilities().await?;
+        ensure!(edition == "full", "WebView Lite 不支持手动验证");
+        let response = self.send_render(req, request.timeout(budget), purpose).await?;
         match response.status() {
             StatusCode::NOT_FOUND => anyhow::bail!("当前 WebView 服务不支持工作区验证，或验证密钥未配置一致"),
             StatusCode::BAD_REQUEST => anyhow::bail!("浏览器无法按书源配置执行该请求"),
@@ -274,7 +286,7 @@ impl RemoteWebView {
         let body = response
             .text()
             .await
-            .map_err(|e| anyhow!("WebView service response failed: {}", e.without_url()))?;
+            .map_err(|e| anyhow!("WebView 服务响应读取失败：{}", if e.is_timeout() { "等待超时" } else { "连接中断" }))?;
         ensure!(
             !body.trim().is_empty(),
             "WebView service returned an empty document"
@@ -304,7 +316,7 @@ impl RemoteWebView {
     }
 
     fn private_request(&self, path: &str) -> anyhow::Result<reqwest::RequestBuilder> {
-        let token = self.verification.token.as_ref().ok_or_else(|| anyhow!("WebView 服务未启用工作区验证"))?;
+        let token = self.verification.token.as_ref().ok_or_else(|| anyhow!("WebView 服务密钥未配置"))?;
         let mut endpoint = self.endpoint.clone();
         let prefix = endpoint.path().trim_end_matches("/render.html");
         endpoint.set_path(&format!("{prefix}{path}"));

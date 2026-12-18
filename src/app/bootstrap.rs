@@ -37,7 +37,7 @@ pub async fn run() -> anyhow::Result<()> {
     tracing::debug!("rule engine created");
     let cache = FileCache::new(format!("{}/cache", cfg.storage_dir));
 
-    let mut book_service = BookService::new(http, parser, cache, &cfg.storage_dir);
+    let mut book_service = BookService::new(http, parser, cache, &cfg.storage_dir).with_sources(repo.clone());
     if let Some(url) = cfg
         .remote_webview_url
         .as_deref()

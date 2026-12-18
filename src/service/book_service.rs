@@ -32,6 +32,8 @@ use tokio::time::{sleep, Duration, Instant};
 pub struct BookService {
     http: HttpClient,
     remote_webview: Option<RemoteWebView>,
+    sources: Option<crate::storage::db::repo::BookSourceRepo>,
+    foreground: Option<uuid::Uuid>,
     parser: RuleEngine,
     cache: FileCache,
     storage_dir: PathBuf,
@@ -68,6 +70,8 @@ impl BookService {
         Self {
             http,
             remote_webview: None,
+            sources: None,
+            foreground: None,
             parser,
             cache,
             storage_dir,
@@ -75,6 +79,33 @@ impl BookService {
             cache_lock: Arc::new(Mutex::new(())),
             source_cookies: Arc::new(RwLock::new(HashMap::new())),
             rate_states: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_sources(mut self, repo: crate::storage::db::repo::BookSourceRepo) -> Self {
+        self.sources = Some(repo);
+        self
+    }
+
+    pub fn set_foreground(&mut self, id: &str) {
+        self.foreground = uuid::Uuid::parse_str(id).ok().filter(|id| id.get_version_num() == 4);
+    }
+
+    pub fn pending(&self, user: &str, id: &str) -> Option<serde_json::Value> {
+        self.remote_webview.as_ref()?.pending(user, uuid::Uuid::parse_str(id).ok()?)
+    }
+
+    pub async fn edition(&self) -> &'static str {
+        match &self.remote_webview {
+            Some(r) => r.capabilities().await.map_or("unavailable", |(edition, _)| edition),
+            None => "absent",
+        }
+    }
+
+    pub async fn preference(&self, user: &str, source: &BookSource, update: Option<bool>) -> Result<bool, AppError> {
+        match &self.sources {
+            Some(repo) => repo.webview_preference(user, &source.book_source_url, update).await,
+            None => Ok(false),
         }
     }
 
@@ -130,16 +161,53 @@ impl BookService {
             .insert(key, cookie.to_string());
     }
 
-    async fn fetch_source_url(
-        &self,
-        user_ns: &str,
-        source: &BookSource,
-        url_rule: &str,
-    ) -> Result<FetchResponse, AppError> {
-        let mut spec = analyze_url(url_rule, "", 1, &source.book_source_url, source)?;
-        self.apply_source_cookie(user_ns, source, &mut spec)
-            .await;
-        self.fetch_with_rate(Some(user_ns), source, spec).await
+    async fn read_page<T>(
+        &self, user: &str, source: &BookSource, mut spec: RequestSpec,
+        stage: &'static str, force: bool,
+        parse: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
+    ) -> Result<T, AppError> {
+        if force && self.remote_webview.is_none() {
+            return Err(AppError::Upstream("WebView 服务未配置，请切回跟随书源规则".into()));
+        }
+        spec.web_view |= force;
+        self.apply_source_cookie(user, source, &mut spec).await;
+        let renderer = self.remote_webview.as_ref().filter(|_| spec.web_view);
+        if renderer.is_some() && (spec.proxy.is_some() || spec.server_id.is_some() || spec.response_type.is_some()
+            || spec.charset.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case("utf-8"))
+            || (spec.method == crate::crawler::fetcher::HttpMethod::GET && spec.body.is_some())) {
+            return Err(AppError::Upstream("WebView 不支持该请求的代理、编码、响应类型或 GET 请求体".into()));
+        }
+        let validate = |mut page: FetchResponse| {
+            anyhow::ensure!(!page.headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("cf-mitigated")
+                && v.trim().eq_ignore_ascii_case("challenge")), VERIFICATION_REQUIRED);
+            if renderer.is_some() {
+                anyhow::ensure!(page.is_successful, "站点返回 HTTP {}", page.status);
+                if let Some(json) = workspace::browser_json(&page.body) {
+                    page.body = json;
+                }
+                page = evaluate_login_check_js(source, &page)
+                    .map_err(|_| anyhow::anyhow!("站点登录检查规则执行失败"))?.unwrap_or(page);
+                anyhow::ensure!(page.is_successful, "站点登录检查未通过");
+            } else {
+                page = apply_login_check_js(source, page);
+            }
+            parse(page)
+        };
+        self.wait_for_rate(source).await;
+        let result = async {
+            if let Some(webview) = renderer {
+                if self.foreground.is_some() && webview.saved_scope(user, source).await?.is_some()
+                    && webview.capabilities().await?.0 == "full" {
+                    return webview.verify_workspace(&spec, user, source, stage, None, self.foreground, validate).await;
+                }
+                let page = webview.fetch_for_source(&spec, user, source, stage).await?;
+                validate(page).map(|(value, _)| value)
+            } else {
+                validate(fetch(&self.http, spec).await?).map(|(value, _)| value)
+            }
+        }.await;
+        self.finish_rate(source).await;
+        result.map_err(|err| AppError::Upstream(err.to_string()))
     }
 
     pub async fn verification_action(&self, user: &str, action: SessionAction) -> Result<SessionReply, AppError> {
@@ -152,46 +220,6 @@ impl BookService {
         let Some(renderer) = &self.remote_webview else { return Ok(false) };
         renderer.verified_source_active(user, source).await
             .map_err(|_| AppError::Upstream("书源验证暂时不可用".into()))
-    }
-
-    async fn fetch_with_rate(
-        &self,
-        user_ns: Option<&str>,
-        source: &BookSource,
-        spec: RequestSpec,
-    ) -> Result<FetchResponse, AppError> {
-        let renderer = self
-            .remote_webview
-            .as_ref()
-            .filter(|_| user_ns.is_some() && spec.web_view);
-        self.wait_for_rate(source).await;
-        let result = if let (Some(webview), Some(user_ns)) = (renderer, user_ns) {
-            webview
-                .fetch_for_source(&spec, user_ns, source)
-                .await
-                .map_err(|error| AppError::Upstream(error.to_string()))
-        } else {
-            fetch(&self.http, spec).await.map_err(AppError::Internal)
-        };
-        self.finish_rate(source).await;
-        let response = result?;
-        if user_ns.is_some() && response.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
-        }) {
-            return Err(AppError::Upstream(VERIFICATION_REQUIRED.to_owned()));
-        }
-        let response = if user_ns.is_some() {
-            apply_login_check_js(source, response)
-        } else {
-            response
-        };
-        if renderer.is_some() && !response.is_successful {
-            return Err(AppError::Upstream(format!(
-                "WebView target returned HTTP {}",
-                response.status
-            )));
-        }
-        Ok(response)
     }
 
     async fn remember_search_links(
@@ -305,19 +333,18 @@ impl BookService {
             .clone()
             .ok_or_else(|| AppError::BadRequest("missing search_url".to_string()))?;
         tracing::info!(source = %source.book_source_name, page, "searching books");
-        let mut spec = analyze_url(&search_url, key, page, &source.book_source_url, source)
+        let spec = analyze_url(&search_url, key, page, &source.book_source_url, source)
             .map_err(|e| {
                 tracing::error!("analyze_url failed: {:?}", e);
                 e
             })?;
 
-        self.apply_source_cookie(user_ns, source, &mut spec)
-            .await;
-
-        let res = self.fetch_with_rate(Some(user_ns), source, spec).await?;
-        tracing::debug!("fetch success, body length: {}", res.body.len());
-        let mut books = self.parser.try_search_books(source, &res.body, &res.url)
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
+        let force = self.preference(user_ns, source, None).await?;
+        let mut books = self.read_page(user_ns, source, spec, "search", force, |res| {
+            let books = self.parser.try_search_books(source, &res.body, &res.url)?;
+            let matched = !books.is_empty();
+            Ok((books, matched))
+        }).await?;
         self.remember_search_links(user_ns, source, &mut books).await?;
         tracing::info!("found {} books", books.len());
         Ok(books)
@@ -333,13 +360,14 @@ impl BookService {
         if rule_find_url.trim().is_empty() {
             return Err(AppError::BadRequest("ruleFindUrl required".to_string()));
         }
-        let mut spec = analyze_url(rule_find_url, "", page, &source.book_source_url, source)?;
+        let spec = analyze_url(rule_find_url, "", page, &source.book_source_url, source)?;
 
-        self.apply_source_cookie(user_ns, source, &mut spec)
-            .await;
-
-        let res = self.fetch_with_rate(Some(user_ns), source, spec).await?;
-        let mut books = self.parser.explore_books(source, &res.body, &res.url);
+        let force = self.preference(user_ns, source, None).await?;
+        let mut books = self.read_page(user_ns, source, spec, "search", force, |res| {
+            let books = self.parser.explore_books(source, &res.body, &res.url);
+            let matched = !books.is_empty();
+            Ok((books, matched))
+        }).await?;
         self.remember_search_links(user_ns, source, &mut books).await?;
         Ok(books)
     }
@@ -435,7 +463,10 @@ impl BookService {
 
         let spec = analyze_url(&login_url, "", 1, &source.book_source_url, source)?;
 
-        let res = self.fetch_with_rate(None, source, spec).await?;
+        self.wait_for_rate(source).await;
+        let result = fetch(&self.http, spec).await;
+        self.finish_rate(source).await;
+        let res = result.map_err(AppError::Internal)?;
         let check_result = if let Some(login_check_js) = source
             .login_check_js
             .as_deref()
@@ -471,11 +502,13 @@ impl BookService {
         &self, user_ns: &str, source: &BookSource, book_url: &str, request_id: Option<&str>,
     ) -> Result<Book, AppError> {
         let request_url = self.link_for_request(user_ns, source, LinkRole::Book, book_url, request_id).await?;
-        let res = self
-            .fetch_source_url(user_ns, source, &request_url)
-            .await?;
-        let mut book =
-            self.parser.book_info(source, &res.body, &res.url, &request_url);
+        let spec = analyze_url(&request_url, "", 1, &source.book_source_url, source)?;
+        let force = self.preference(user_ns, source, None).await?;
+        let mut book = self.read_page(user_ns, source, spec, "detail", force, |res| {
+            let book = self.parser.book_info(source, &res.body, &res.url, &request_url);
+            let matched = !book.name.trim().is_empty() || book.toc_url.is_some();
+            Ok((book, matched))
+        }).await?;
         strip_render_options(&mut book.book_url);
         book.book_request_id = request_id.map(str::to_owned);
         if book.book_request_id.is_none() {
@@ -585,7 +618,8 @@ impl BookService {
         } else {
             None
         };
-        let cache_key = request_cache_key(toc_url, effective_id);
+        let force = self.preference(user_ns, source, None).await?;
+        let cache_key = source_cache_key(source, toc_url, effective_id, force);
         let (owner, epoch) = {
             let _guard = self.cache_lock.lock().await;
             let owner = match book_url.filter(|url| !url.trim().is_empty()) {
@@ -621,8 +655,13 @@ impl BookService {
         };
         let (chapters, _) = self
             .read_catalog_pages(&request_url, |url| async move {
-                let page = self.fetch_source_url(user_ns, source, &url).await?;
-                Ok(self.parser.chapter_list(source, &page.body, &page.url))
+                let spec = analyze_url(&url, "", 1, &source.book_source_url, source)?;
+                self.read_page(user_ns, source, spec, "catalog", force, |page| {
+                    let result = self.parser.chapter_list(source, &page.body, &page.url);
+                    let matched = !result.0.is_empty() || !result.1.is_empty();
+                    anyhow::ensure!(matched, "书源目录规则未匹配到章节");
+                    Ok((result, matched))
+                }).await
             })
             .await?;
         let chapters = self.remember_chapter_links(user_ns, source, chapters).await?;
@@ -794,7 +833,8 @@ impl BookService {
         let effective_id = if self.remote_webview.is_some() {
             request_id.filter(|id| *id != "http").or(inline_request.as_deref())
         } else { None };
-        let cache_key = request_cache_key(chapter_url, effective_id);
+        let force = self.preference(user_ns, source, None).await?;
+        let cache_key = source_cache_key(source, chapter_url, effective_id, force);
         let book_key = md5_hex(book_url);
         tracing::debug!(
             "get_content called, chapter_url={}, book_key={}",
@@ -806,7 +846,7 @@ impl BookService {
             let _guard = self.cache_lock.lock().await;
             let epoch = self.catalog_epoch(user_ns, &owner).await?;
             if !refresh {
-                if effective_id.is_none() && epoch.is_none() {
+                if !force && effective_id.is_none() && epoch.is_none() {
                     self.restore_legacy_chapter_cache(user_ns, book_url, chapter_url).await;
                 }
                 if let Ok(Some(cached)) = self.cache.get(user_ns, &book_key, &cache_key).await {
@@ -833,13 +873,14 @@ impl BookService {
             visited_urls.insert(webview_link_identity(&current_url).to_owned());
 
             tracing::debug!("get_content fetching page");
-            let res = self
-                .fetch_source_url(user_ns, source, &current_url)
-                .await?;
-            if !res.is_successful {
-                return Err(AppError::Upstream(format!("chapter content request returned HTTP {}", res.status)));
-            }
-            let rendered = self.remote_webview.is_some() && webview_link(&current_url).is_some();
+            let spec = analyze_url(&current_url, "", 1, &source.book_source_url, source)?;
+            let rendered = self.remote_webview.is_some() && (force || spec.web_view);
+            let (res, content) = self.read_page(user_ns, source, spec, "chapter", force, |res| {
+                anyhow::ensure!(res.is_successful, "chapter content request returned HTTP {}", res.status);
+                let content = self.parser.try_content(source, &res.body, &res.url)?;
+                anyhow::ensure!(!content.trim().is_empty(), "书源未返回正文，请重试或更换书源");
+                Ok(((res, content), true))
+            }).await?;
             let page_url = if rendered {
                 res.url.as_str()
             } else {
@@ -849,8 +890,6 @@ impl BookService {
                 chapter_site_url.clone_from(&res.url);
             }
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
-            let content = self.parser.try_content(source, &res.body, &res.url)
-                .map_err(|error| AppError::BadRequest(error.to_string()))?;
             tracing::debug!("get_content parsed content len={}", content.len());
 
             if !content.is_empty() {
@@ -2192,6 +2231,15 @@ fn books_match_for_delete(existing: &Book, target: &Book) -> bool {
         && !target.author.is_empty()
         && existing.name == target.name
         && existing.author == target.author
+}
+
+fn source_cache_key(source: &BookSource, url: &str, id: Option<&str>, force: bool) -> String {
+    let key = request_cache_key(url, id);
+    if force {
+        format!("{key}\0force:{}", md5_hex(&source.book_source_url))
+    } else {
+        key
+    }
 }
 
 pub(crate) fn request_cache_key(url: &str, id: Option<&str>) -> String {

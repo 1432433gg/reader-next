@@ -6,6 +6,10 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 
 const VERIFICATION_REVISION_PREFIX: &str = "webview-verification-revision:";
 
+fn preference_key(url: &str) -> String {
+    format!("webview-force:{}", hex::encode(Sha256::digest(url.as_bytes())))
+}
+
 fn verification_revision_key(source_url: &str) -> String {
     format!("{VERIFICATION_REVISION_PREFIX}{}", hex::encode(Sha256::digest(source_url.as_bytes())))
 }
@@ -60,8 +64,8 @@ impl BookSourceRepo {
             .bind(book_source_url)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name=?2")
-            .bind(user_ns).bind(verification_revision_key(book_source_url))
+        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name IN (?2,?3)")
+            .bind(user_ns).bind(verification_revision_key(book_source_url)).bind(preference_key(book_source_url))
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -74,7 +78,7 @@ impl BookSourceRepo {
             .bind(user_ns)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name LIKE ?2")
+        sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND (name LIKE ?2 OR name LIKE 'webview-force:%')")
             .bind(user_ns).bind(format!("{VERIFICATION_REVISION_PREFIX}%"))
             .execute(&mut *transaction)
             .await?;
@@ -94,6 +98,26 @@ impl BookSourceRepo {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|r| r.get::<String, _>("json")))
+    }
+
+    pub async fn webview_preference(&self, user: &str, url: &str, update: Option<bool>) -> Result<bool, AppError> {
+        let name = preference_key(url);
+        if let Some(force) = update {
+            if force {
+                let changed = sqlx::query(
+                    "INSERT INTO json_documents(namespace,name,json,updated_at)
+                     SELECT user_ns,?3,'true',?4 FROM book_sources WHERE user_ns=?1 AND book_source_url=?2
+                     ON CONFLICT(namespace,name) DO UPDATE SET json='true',updated_at=excluded.updated_at"
+                ).bind(user).bind(url).bind(&name).bind(now_ts()).execute(&self.pool).await?;
+                if changed.rows_affected() == 0 { return Err(AppError::NotFound("未找到已保存的书源".into())); }
+            } else {
+                sqlx::query("DELETE FROM json_documents WHERE namespace=?1 AND name=?2")
+                    .bind(user).bind(&name).execute(&self.pool).await?;
+            }
+            return Ok(force);
+        }
+        Ok(sqlx::query_scalar::<_, i64>("SELECT 1 FROM json_documents WHERE namespace=?1 AND name=?2 AND json='true'")
+            .bind(user).bind(name).fetch_optional(&self.pool).await?.is_some())
     }
 
     pub async fn verification_source(

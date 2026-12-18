@@ -99,12 +99,12 @@ try {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const body = Buffer.concat(chunks);
-        renders.push(JSON.parse(body.toString()));
+        if (body.length) renders.push(JSON.parse(body.toString()));
         if (renderFailure) {
           res.writeHead(503).end('{"error":"fixture_unavailable"}');
           return;
         }
-        const service = await fetch(new URL(req.url, rendererUrl), { method: req.method, body });
+        const service = await fetch(new URL(req.url, rendererUrl), { method: req.method, body, headers: Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.startsWith("x-webview-"))) });
         const headers = { "content-type": service.headers.get("content-type") ?? "text/html" };
         for (const key of ["x-webview-final-url", "x-webview-status"]) {
           if (!legacyRenderer && service.headers.has(key)) headers[key] = service.headers.get(key);

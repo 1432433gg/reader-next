@@ -25,6 +25,10 @@ struct ActiveSession {
     remote: Uuid,
     cancelled: watch::Sender<bool>,
     resume: mpsc::Sender<()>,
+    foreground: Option<Uuid>,
+    origin: String,
+    stage: &'static str,
+    attempt: u32,
     source: Arc<BookSource>,
     scope: SourceScope,
 }
@@ -101,7 +105,7 @@ struct PendingRender {
     guard: PendingGuard,
     origin: String,
     operation: Uuid,
-    events: mpsc::Sender<Event>,
+    events: Option<mpsc::Sender<Event>>,
     cancelled: watch::Receiver<bool>,
     resume: mpsc::Receiver<()>,
 }
@@ -114,18 +118,28 @@ impl RemoteWebView {
         Ok(WorkspaceRun { running, user: user.to_owned() })
     }
 
+    pub(crate) fn pending(&self, user: &str, foreground: Uuid) -> Option<Value> {
+        self.verification.sessions.lock().unwrap().iter().find_map(|(id,s)| {
+            (s.user == user && s.foreground == Some(foreground) && !*s.cancelled.borrow()).then(|| json!({
+                "id": id.to_string(), "operation": s.operation.to_string(), "origin": s.origin,
+                "source": s.source.book_source_name, "stage": s.stage, "attempt": s.attempt
+            }))
+        })
+    }
+
     pub(crate) async fn verify_workspace<T>(
         &self,
         request: &RequestSpec,
         user: &str,
         source: &BookSource,
         stage: &'static str,
-        events: mpsc::Sender<Event>,
+        events: Option<mpsc::Sender<Event>>,
+        foreground: Option<Uuid>,
         validate: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
     ) -> anyhow::Result<T> {
-        ensure!(!events.is_closed(), "已取消书源验证");
+        ensure!(events.as_ref().is_none_or(|e| !e.is_closed()), "已取消书源验证");
         let scope = self.saved_scope(user, source).await?.ok_or_else(|| anyhow!("书源已修改，请保存后重新验证"))?;
-        match self.begin_workspace(request, &scope).await? {
+        match self.begin_workspace(request, &scope, stage).await? {
             RenderOutcome::Ready(document) => {
                 ensure!(self.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
                 validate(document).map(|(output, _)| output)
@@ -140,6 +154,7 @@ impl RemoteWebView {
                 self.verification.sessions.lock().unwrap().insert(id, ActiveSession {
                     user: user.to_owned(),
                     operation,
+                    foreground, stage, attempt: 0, origin: session.origin.clone(),
                     remote,
                     cancelled: cancel,
                     resume: send_resume,
@@ -212,16 +227,27 @@ impl PendingRender {
             "id": id.to_string(), "operation": self.operation.to_string(),
             "origin": self.origin, "source": source.book_source_name, "stage": stage,
         }).to_string());
-        events.send(request).await.map_err(|_| anyhow!("已取消书源验证"))?;
+        if let Some(tx) = events {
+            tx.send(request).await.map_err(|_| anyhow!("已取消书源验证"))?;
+        }
         let wait = async {
             while self.resume.recv().await.is_some() {
+                let started = tokio::time::Instant::now();
                 loop {
                     let response = self.guard.renderer.verification_request(self.guard.remote, "result", None).await?;
                     match response.status() {
                         StatusCode::CONFLICT => tokio::time::sleep(Duration::from_millis(80)).await,
                         StatusCode::ACCEPTED => {
                             let event = Event::default().event("verification_pending").data(id.to_string());
-                            events.send(event).await.map_err(|_| anyhow!("已取消书源验证"))?;
+                            if started.elapsed() < Duration::from_secs(4) {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                continue;
+                            }
+                            if let Some(tx) = events {
+                                tx.send(event).await.map_err(|_| anyhow!("已取消书源验证"))?;
+                            } else if let Some(s) = self.guard.renderer.verification.sessions.lock().unwrap().get_mut(&id) {
+                                s.attempt += 1;
+                            }
                             break;
                         }
                         StatusCode::GONE => bail!("书源验证已过期"),
@@ -233,7 +259,7 @@ impl PendingRender {
         };
         let document = tokio::select! {
             biased;
-            _ = events.closed() => Err(anyhow!("已取消书源验证")),
+            _ = async { if let Some(tx) = events { tx.closed().await } else { std::future::pending::<()>().await } } => Err(anyhow!("已取消书源验证")),
             _ = self.cancelled.changed() => Err(anyhow!("已取消书源验证")),
             settled = tokio::time::timeout(LIFETIME, wait) => {
                 settled.unwrap_or_else(|_| Err(anyhow!("书源验证已过期")))
@@ -241,12 +267,14 @@ impl PendingRender {
         }?;
         let (result, retain) = validate(document)?;
         ensure!(self.guard.renderer.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
-        ensure!(!events.is_closed() && !*self.cancelled.borrow(), "已取消书源验证");
+        ensure!(events.as_ref().is_none_or(|e| !e.is_closed()) && !*self.cancelled.borrow(), "已取消书源验证");
         if retain {
             let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
             ensure!(response.status().is_success(), "无法保留已验证的站点会话");
         }
-        let _ = events.send(Event::default().event("verification_resolved").data(id.to_string())).await;
+        if let Some(tx) = events {
+            let _ = tx.send(Event::default().event("verification_resolved").data(id.to_string())).await;
+        }
         Ok(result)
     }
 }

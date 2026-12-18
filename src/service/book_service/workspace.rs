@@ -225,7 +225,8 @@ impl WorkspaceProbe<'_> {
                 self.user,
                 self.source,
                 stage,
-                self.events.clone(),
+                Some(self.events.clone()),
+                None,
                 |mut page| {
                     ensure!(
                         page.is_successful,
@@ -268,7 +269,7 @@ fn reportable_book_url(rule: &str) -> Option<String> {
     .then(|| url.into())
 }
 
-fn browser_json(body: &str) -> Option<String> {
+pub(super) fn browser_json(body: &str) -> Option<String> {
     let document = Html::parse_document(body);
     let marker = Selector::parse("head > meta[name='color-scheme'][content='light dark']")
         .expect("valid document selector");
