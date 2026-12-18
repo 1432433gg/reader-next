@@ -23,6 +23,7 @@ async function listen(server, host = '127.0.0.1') {
 
 let challenge = false
 let emptyTag
+let unlabeled
 let renew = false
 let hits = []
 const site = createServer(async (req, res) => {
@@ -43,8 +44,19 @@ const site = createServer(async (req, res) => {
   if (path === '/search' && emptyTag) {
     return res.end(`<main><${emptyTag}>没有找到相关书籍</${emptyTag}></main>`)
   }
+  if (path === '/slow') return setTimeout(() => res.end('ready'), 3500)
+  if (unlabeled && (path === '/search' || path === '/one')) {
+    const search = path === '/search'
+    const ad = search ? '<a class="banner" aria-label="广告" href="/promo">广告</a>' :
+      '<a href="/promo"><img alt="广告" width="48" height="28" src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E"></a>'
+    const result = search ? '<article><a href="/book">简体與繁體书名</a></article>' : '<p>春日山谷，微風輕拂樹梢。</p>'
+    const insert = 'document.getElementById("result").innerHTML=' + JSON.stringify(result)
+    const script = unlabeled === 'fetch' ? `fetch("/slow").then(r=>r.text()).then(()=>${insert})` :
+      `setTimeout(()=>${insert},2600)`
+    return res.end(`<main>${ad}<div id="result"></div><script>${script}</script></main>`)
+  }
   const pages = {
-    '/search': '<article><span>简体书名與繁體書名</span><a href="/book">详情</a></article>',
+    '/search': '<article><a href="/book">简体书名與繁體書名</a></article>',
     '/book': '<h1>简体书名與繁體書名</h1><a class="catalog" href="/toc">目录</a>',
     '/toc': '<article><a href="/one">第一章</a></article><article><a href="/two">第二章</a></article>',
     '/one': '<p>春风吹过山谷，遠方燈火漸明。</p>',
@@ -61,7 +73,7 @@ const bookSourceUrl = await listen(site, tunnel ? '192.0.2.1' : '127.0.0.1')
 const source = {
   bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
   searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture'}),
-  ruleSearch: { bookList:'article', name:'span@text', bookUrl:'a@href' },
+  ruleSearch: { bookList:'article', name:'a@text', bookUrl:'a@href' },
   ruleBookInfo: { name:'h1@text', tocUrl:'.catalog@href' },
   ruleToc: { chapterList:'article', chapterName:'a@text', chapterUrl:'a@href' },
   ruleContent: { content:'p@text' },
@@ -69,8 +81,8 @@ const source = {
 const search = { key:'简体书名', bookSourceUrl }
 try {
   for (const edition of (tunnel ? ['full'] : ['absent','lite','full'])) {
-    const renderer = new Renderer(10000, 4, undefined, undefined, undefined, edition)
-    const service = createRenderServer(renderer, 10000, key)
+    const renderer = new Renderer(12000, 4, undefined, undefined, undefined, edition)
+    const service = createRenderServer(renderer, 12000, key)
     const endpoint = tunnel || (edition === 'absent' ? '' : await listen(service))
     const port = createServer()
     const reader = await listen(port)
@@ -145,6 +157,33 @@ try {
           console.log('PASS',edition,tag,'没有找到相关书籍, empty Reader list, one POST')
         }
         emptyTag = undefined
+        // Exercise the review pages without an explicit wait or any loading
+        // label. Count the initiating document separately from its own fetch.
+        for (unlabeled of ['fetch','timer']) {
+          hits = []
+          const start = Date.now()
+          const results = await call('searchBook',search,randomUUID())
+          const searchMs = Date.now() - start
+          assert.equal(results.length,1)
+          assert.equal(results[0].name,'简体與繁體书名')
+          assert.equal(results[0].bookUrl,bookSourceUrl+'/book')
+          assert.deepEqual(hits.filter(h=>h[1]==='/search'),[['POST','/search','q=fixture']])
+          const pending = unlabeled === 'fetch' ? 1 : 0
+          assert.equal(hits.filter(h=>h[1]==='/slow').length,pending)
+          const chapterStart = Date.now()
+          const body = await call('getBookContent',{
+            bookUrl:results[0].bookUrl,chapterUrl:bookSourceUrl+'/one',bookSourceUrl,refresh:1,
+          },randomUUID())
+          const chapterMs = Date.now() - chapterStart
+          assert.equal(body.trim(),'春日山谷，微風輕拂樹梢。')
+          assert.deepEqual(hits.filter(h=>h[1]==='/one'),[['GET','/one','']])
+          assert.equal(hits.filter(h=>h[1]==='/slow').length,2*pending)
+          console.log('PASS unlabeled',JSON.stringify({
+            edition,mode:unlabeled,wait:0,searchMs,chapterMs,title:results[0].name,body:body.trim(),
+            requests:hits.filter(h=>h[1]!=='/favicon.ico').map(h=>h.slice(0,2)),
+          }))
+        }
+        unlabeled = undefined
         challenge = true
         await assert.rejects(call('searchBook',search),/验证/)
         assert.equal(await call('webviewPending',randomUUID()),null)
