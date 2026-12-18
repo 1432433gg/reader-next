@@ -347,19 +347,26 @@ impl RemoteWebView {
         role: LinkRole,
         links: &[&str],
     ) -> Result<Vec<Option<String>>, AppError> {
-        let force = BookSourceRepo::new(self.pool.clone()).webview_preference(user, source, None).await?;
+        let repo = BookSourceRepo::new(self.pool.clone());
+        let force = repo.webview_preference(user, source, None).await?;
+        // Saved plain chapter URLs need an opaque identity too. Otherwise two
+        // accounts on the same device share the browser's legacy "http" key.
+        let scoped_chapter = matches!(role, LinkRole::Chapter) && repo.get(user, source).await?.is_some();
         let mut ids = Vec::new();
         let mut transaction = None;
         for link in links {
-            let Some((url, options)) = webview_link(link).or_else(|| force.then_some((*link, ""))) else {
+            let Some((url, options)) = webview_link(link).or_else(|| (force || scoped_chapter).then_some((*link, ""))) else {
                 ids.push(None);
                 continue;
             };
             let scope = role.key(source, url);
             let id = if force {
                 md5_hex(&format!("force\0{user}\0{scope}\0{options}"))
-            } else {
+            } else if user == "default" && !options.is_empty() {
+                // Continue reading the existing single-user rendered caches.
                 md5_hex(&format!("{scope}\0{options}"))
+            } else {
+                md5_hex(&format!("follow\0{user}\0{scope}\0{options}"))
             };
             let name = format!("{scope}-{id}");
             let json =
@@ -501,6 +508,31 @@ mod tests {
             assert!(!message.contains("private text"), "{case}");
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn saved_source_modes_and_users_have_distinct_identities() {
+        let pool = crate::storage::db::init_pool("sqlite::memory:").await.unwrap();
+        let client = RemoteWebView::new("http://webview:8050", Duration::from_secs(15), pool.clone()).unwrap();
+        let repo = BookSourceRepo::new(pool);
+        let url = "https://fixture.invalid/chapter";
+        let mut ids = std::collections::HashSet::new();
+        for user in ["alice", "bob"] {
+            for site in ["https://a.invalid", "https://b.invalid"] {
+                let source = BookSource { book_source_url: site.into(), ..Default::default() };
+                let raw = serde_json::to_string(&source).unwrap();
+                repo.upsert(user, &source, &raw).await.unwrap();
+                for force in [false, true] {
+                    assert_eq!(repo.webview_preference(user, site, Some(force)).await.unwrap(), force);
+                    let id = client.remember_request(user, site, LinkRole::Chapter, url).await.unwrap().unwrap();
+                    assert_eq!(client.request_by_id(user, site, LinkRole::Chapter, url, &id).await.unwrap(), url);
+                    assert!(ids.insert(id));
+                }
+                assert_eq!(repo.get(user, site).await.unwrap().as_ref(), Some(&raw));
+                repo.delete(user, site).await.unwrap();
+                assert!(!repo.webview_preference(user, site, None).await.unwrap());
+            }
+        }
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import SourceManager from './SourceManager.vue'
 import SourceEditorPanel from './source-manager/SourceEditorPanel.vue'
+vi.mock('../api/http', () => ({ default: { post: vi.fn(async () => ({ data: { edition: 'lite', force: false } })) } }))
 vi.mock('../api/source', async (original) => ({ ...await original<typeof import('../api/source')>(), getBookSources: vi.fn(async () => []) }))
 let wrapper: ReturnType<typeof mount>
 const originalWidth = window.innerWidth, originalHeight = window.innerHeight
