@@ -154,6 +154,10 @@ impl RemoteWebView {
         Ok((edition, Duration::from_millis(timeout + 5000)))
     }
 
+    pub(crate) async fn can_prompt(&self, user: &str, source: &BookSource) -> anyhow::Result<bool> {
+        Ok(self.saved_scope(user, source).await?.is_some() && self.capabilities().await?.0 == "full")
+    }
+
     pub async fn fetch_for_source(&self, req: &RequestSpec, user: &str, source: &BookSource, purpose: &'static str) -> anyhow::Result<FetchResponse> {
         let request = match self.saved_scope(user, source).await? {
             Some(scope) => scope.attach(self.private_request("/verification/render")?),

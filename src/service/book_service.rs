@@ -196,8 +196,7 @@ impl BookService {
         self.wait_for_rate(source).await;
         let result = async {
             if let Some(webview) = renderer {
-                if self.foreground.is_some() && webview.saved_scope(user, source).await?.is_some()
-                    && webview.capabilities().await?.0 == "full" {
+                if self.foreground.is_some() && webview.can_prompt(user, source).await? {
                     return webview.verify_workspace(&spec, user, source, stage, None, self.foreground, validate).await;
                 }
                 let page = webview.fetch_for_source(&spec, user, source, stage).await?;
