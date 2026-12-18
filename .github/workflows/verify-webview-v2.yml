@@ -1,0 +1,74 @@
+name: Verify Reader WebView pair
+on:
+  push:
+    branches: [codex/verify-webview-v2]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d9922b06b47f7b883ff465f306dee5c2a18c2057
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: 1432433gg/webview-next
+          ref: dce57c9e17837769024c33a249248201b9ff898a
+          path: renderer
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: webview-v2-${{ matrix.check }}-${{ hashFiles('Cargo.lock') }}-r1
+      - name: Build and test exact checkouts
+        run: |
+          set -eu
+          git rev-parse HEAD
+          git -C renderer rev-parse HEAD
+          rustc -V
+          cargo -V
+          if [[ "${{ matrix.check }}" == release ]]; then
+            cargo build --release --locked
+            sha256sum target/release/reader-next
+          else
+            cargo build --locked
+            cargo test --locked
+          fi
+      - name: Exercise Reader and both local editions
+        if: matrix.check == 'tests'
+        run: |
+          set -eu
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          (cd renderer && npm ci && npm run build && npx playwright install --with-deps chromium)
+          (cd frontend && npm ci && npm test && npm run build)
+          export WEBVIEW_TEST_ENTRY=$PWD/renderer/dist/app/main.js
+          export READER_TEST_BIN=$PWD/target/debug/reader-next
+          export WEBVIEW_INTERACTIVE_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$WEBVIEW_INTERACTIVE_TOKEN"
+          status=0
+          for case in tests/webview-*.mjs; do
+            echo "Running $case"
+            timeout 240 node "$case" || status=1
+          done
+          git diff --exit-code HEAD
+          exit $status
+
