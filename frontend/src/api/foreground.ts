@@ -35,14 +35,14 @@ export function observeOperation() {
     }
   }
 
-  function stop() {
+  function stop(cancel = false) {
     if (stopped) return
     stopped = true
     clearTimeout(timer)
     controller.abort()
     if (prompt && currentPrompt.value === prompt) {
       currentPrompt.value = null
-      void verificationAction(prompt, 'cancel').catch(() => undefined)
+      if (cancel) void verificationAction(prompt, 'cancel').catch(() => undefined)
     }
   }
   return { id, stop }

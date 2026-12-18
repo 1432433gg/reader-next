@@ -14,19 +14,19 @@
     </div>
     <div v-if="image" class="verification-scroll">
       <div
-      :style="{ width: zoom * 100 + '%', touchAction: zoom > 1 ? 'pan-x pan-y' : 'none' }"
-      ref="viewport"
-      class="verification-viewport"
-      tabindex="0"
-      aria-label="站点验证页面"
-      @pointerdown="pointerDown"
-      @pointerup="pointerUp"
-      @pointercancel="start = null"
-      @wheel.prevent="wheel"
-      @keydown="key"
-    >
-      <img :src="image" alt="站点验证页面" draggable="false">
-    </div>
+        :style="{ width: zoom * 100 + '%', touchAction: zoom > 1 ? 'pan-x pan-y' : 'none' }"
+        ref="viewport"
+        class="verification-viewport"
+        tabindex="0"
+        aria-label="站点验证页面"
+        @pointerdown="pointerDown"
+        @pointerup="pointerUp"
+        @pointercancel="start = null"
+        @wheel.prevent="wheel"
+        @keydown="key"
+      >
+        <img :src="image" alt="站点验证页面" draggable="false">
+      </div>
     </div>
     <p v-else role="status">{{ problem || '正在载入验证页面…' }}</p>
     <form v-if="image" class="verification-input" @submit.prevent="sendText">
@@ -248,7 +248,27 @@ button { min-height: 44px; padding: .4rem .8rem; background: transparent; color:
 .verification-tools button { padding: .25rem .55rem; min-width: 44px; }
 .verification-panel.expanded { width: 100vw; height: 100dvh; max-width: 100vw; max-height: 100dvh; border-radius: 0; padding-top: max(.75rem, env(safe-area-inset-top)); }
 .verification-scroll { width: min(100%, max(180px, calc((100dvh - 330px) * 390 / 620))); max-height: max(180px, calc(100dvh - 330px)); margin: .6rem auto; overflow: auto; overscroll-behavior: contain; }
-.expanded .verification-scroll { width: min(100%, 780px); }
+.expanded .verification-scroll { width: min(100%, max(240px, (100dvh - 310px) * 390 / 620)); }
+@media (orientation: landscape) and (max-height: 560px) and (min-width: 640px) {
+  .verification-panel.expanded[open] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 46%);
+    grid-template-rows: repeat(6, auto);
+    column-gap: .8rem;
+    align-items: center;
+    padding: .5rem max(.75rem, env(safe-area-inset-right)) .5rem max(.75rem, env(safe-area-inset-left));
+  }
+  .expanded .verification-scroll {
+    grid-row: 1 / 7;
+    grid-column: 1;
+    width: min(100%, calc((100dvh - 18px) * 390 / 620));
+    max-height: calc(100dvh - 18px);
+    margin: auto;
+  }
+  .expanded p { margin: .18rem 0; }
+  .expanded .verification-origin { padding: .2rem; }
+}
+
 .verification-viewport { box-sizing: border-box; aspect-ratio: 390 / 620; touch-action: none; user-select: none; }
 .verification-viewport img { display: block; width: 100%; height: 100%; border-radius: .55rem; }
 .verification-input { display: flex; align-items: center; gap: .25rem; }

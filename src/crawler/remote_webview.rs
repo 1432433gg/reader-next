@@ -26,6 +26,7 @@ pub(crate) const WEBVIEW_RENDER_TIMEOUT: &str = "WebView 等待页面加载超�
 #[derive(Clone)]
 pub struct RemoteWebView {
     endpoint: Url,
+    instance: uuid::Uuid,
     client: Client,
     pool: SqlitePool,
     pub(super) verification: super::webview_verification::VerificationRegistry,
@@ -109,7 +110,7 @@ impl RemoteWebView {
         let Some((json, generation)) = stored else { return Ok(None) };
         let saved = book_source_from_value(serde_json::from_str(&json)?)?;
         if serde_json::to_value(&saved)? != serde_json::to_value(source)? { return Ok(None); }
-        Ok(Some(SourceScope::new(user, &saved, &generation)?))
+        Ok(Some(SourceScope::new(user, &saved, &format!("{}:{generation}", self.instance))?))
     }
 
     pub fn new(base_url: &str, timeout: Duration, pool: SqlitePool) -> anyhow::Result<Self> {
@@ -132,6 +133,7 @@ impl RemoteWebView {
             .build()?;
         Ok(Self {
             endpoint,
+            instance: uuid::Uuid::new_v4(),
             client,
             pool,
             verification: Default::default(),

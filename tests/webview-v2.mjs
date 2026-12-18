@@ -15,10 +15,10 @@ const { Renderer } = await import(pathToFileURL(resolve(dist, '../render/rendere
 const { createRenderServer } = await import(pathToFileURL(resolve(dist, 'server.js')))
 const key = process.env.WEBVIEW_INTERACTIVE_TOKEN
 const scratch = await mkdtemp(join(tmpdir(), 'reader-v2-'))
-async function listen(server) {
-  server.listen(0, '127.0.0.1')
+async function listen(server, host = '127.0.0.1') {
+  server.listen(0, host)
   await once(server, 'listening')
-  return 'http://127.0.0.1:' + server.address().port
+  return 'http://' + host + ':' + server.address().port
 }
 
 let challenge = false
@@ -49,7 +49,8 @@ const site = createServer(async (req, res) => {
   if (!pages[path]) return res.writeHead(404).end()
   res.end('<nav><button>下一页</button></nav><main aria-busy="true">加载中</main><script>setTimeout(()=>{const m=document.querySelector("main");m.removeAttribute("aria-busy");m.innerHTML=' + JSON.stringify(pages[path]) + '},850)</script>')
 })
-const bookSourceUrl = await listen(site)
+const tunnel = process.env.WEBVIEW_TEST_TUNNEL
+const bookSourceUrl = await listen(site, tunnel ? '192.0.2.1' : '127.0.0.1')
 const source = {
   bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
   searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture', webViewDelayTime:80}),
@@ -60,10 +61,10 @@ const source = {
 }
 const search = { key:'简体书名', bookSourceUrl }
 try {
-  for (const edition of ['absent','lite','full']) {
+  for (const edition of (tunnel ? ['full'] : ['absent','lite','full'])) {
     const renderer = new Renderer(10000, 4, undefined, undefined, undefined, edition)
     const service = createRenderServer(renderer, 10000, key)
-    const endpoint = edition === 'absent' ? '' : await listen(service)
+    const endpoint = tunnel || (edition === 'absent' ? '' : await listen(service))
     const port = createServer()
     const reader = await listen(port)
     port.close()
@@ -74,7 +75,7 @@ try {
       CHAPTER_UPDATE_INTERVAL_HOURS:'0',
     },stdio:['ignore','ignore','inherit']})
     async function call(op, body, foreground) {
-      const response = await fetch(reader + '/reader3/' + op, {
+      const response = await fetch(reader + '/reader3/' + op, op === 'getBookshelf' ? {} : {
         method:'POST', headers:{'content-type':'application/json', ...(foreground && {'x-reader-operation':foreground})},
         body:JSON.stringify(body),
       })
@@ -118,7 +119,7 @@ try {
         if (await fetch(reader+'/health').then(r=>r.ok,()=>false)) break
         await delay(100)
       }
-      if (edition === 'absent') await call('saveBookSource',source)
+      if (tunnel || edition === 'absent') await call('saveBookSource',source)
       const saved = await call('getBookSource',{bookSourceUrl})
       const pref = force=>call('webviewPreference',{bookSourceUrl,force})
       assert.deepEqual(await pref(),{force:false,edition})
@@ -146,6 +147,7 @@ try {
         assert.deepEqual(hits.filter(h=>h[1]==='/search'),[['POST','/search','q=fixture']])
         assert.equal(books[0].name,'简体书名與繁體書名')
         const {bookUrl,bookRequestId} = books[0]
+        assert.ok(bookRequestId && bookRequestId !== 'http')
         const book = await call('getBookInfo',{url:bookUrl,bookRequestId,bookSourceUrl},randomUUID())
         assert.equal(book.tocUrl,bookSourceUrl+'/toc')
         const list = await call('getChapterList',{bookUrl,bookSourceUrl,tocUrl:book.tocUrl,tocRequestId:book.tocRequestId,refresh:1},randomUUID())
@@ -154,6 +156,10 @@ try {
         assert.match(await call('getBookContent',chapter(0),randomUUID()),/春风吹过山谷，遠方燈火漸明。/)
         assert.match(await call('getBookContent',chapter(1),randomUUID()),/山間清泉，流水无声。/)
         assert.equal(hits.filter(h=>h[1].startsWith('/accepted')).length,edition==='full'?1:0)
+        await call('saveBook',{...book,origin:bookSourceUrl,durChapterIndex:1,durChapterPos:42})
+        const shelf = await call('getBookshelf',{})
+        const savedBook = shelf.find(item=>item.bookUrl===bookUrl)
+        assert.ok(savedBook)
         if (edition==='full') {
           renew = true
           await prompt('getBookContent',chapter(1),'chapter',true)
@@ -165,7 +171,9 @@ try {
         }
       }
       challenge = false
+      const beforeReset = await call('getBookshelf',{})
       assert.deepEqual(await pref(false),{edition,force:false})
+      assert.deepEqual(await call('getBookshelf',{}),beforeReset)
       assert.deepEqual(await call('getBookSource',{bookSourceUrl}),saved)
       assert.deepEqual(await call('searchBook',search),[])
       console.log('PASS',edition,'follow/force/reset, source JSON and expected routing', hits.map(h=>h.slice(0,2)))

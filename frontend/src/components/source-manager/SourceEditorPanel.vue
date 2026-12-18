@@ -98,11 +98,12 @@
       </div>
     </div>
     <div v-else class="login-pane">
+      <p v-if="expanded && source && edition !== 'full'">手动验证需要可用的 WebView Full 服务。</p>
       <SourceVerificationPanel
-        v-if="expanded && source"
+        v-else-if="expanded && source"
         :key="source.bookSourceUrl"
         :source-url="source.bookSourceUrl"
-        :can-start="edition === 'full' && !!canVerify"
+        :can-start="!!canVerify"
       />
       <p v-else-if="expanded">请选择一个已保存的书源。</p>
     </div>

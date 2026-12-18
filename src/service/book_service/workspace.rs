@@ -215,7 +215,7 @@ impl WorkspaceProbe<'_> {
                 .apply_source_cookie(self.user, self.source, &mut spec)
                 .await;
         }
-        if !spec.web_view {
+        if !spec.web_view && !self.service.preference(self.user, self.source, None).await? {
             spec.web_js = None;
             spec.web_view_delay_time = 0;
         }

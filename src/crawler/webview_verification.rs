@@ -200,7 +200,10 @@ impl RemoteWebView {
         }
         match response.status() {
             StatusCode::CONFLICT => Ok(SessionReply::Busy),
-            StatusCode::GONE => Ok(SessionReply::Closed),
+            StatusCode::GONE => {
+                session.cancelled.send_replace(true);
+                Ok(SessionReply::Closed)
+            },
             StatusCode::OK if operation == "frame" => {
                 let body: Frame = response.json().await?;
                 ensure!(body.jpeg.len() <= 2 * 1024 * 1024, "verification frame too large");
@@ -266,12 +269,11 @@ impl PendingRender {
             }
         }?;
         let (result, retain) = validate(document)?;
+        ensure!(retain, "站点验证后书源规则未匹配到可用内容");
         ensure!(self.guard.renderer.saved_scope(user, source).await? == Some(scope), "书源已修改，请重新验证");
         ensure!(events.as_ref().is_none_or(|e| !e.is_closed()) && !*self.cancelled.borrow(), "已取消书源验证");
-        if retain {
-            let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
-            ensure!(response.status().is_success(), "无法保留已验证的站点会话");
-        }
+        let response = self.guard.renderer.verification_request(self.guard.remote, "accept", None).await?;
+        ensure!(response.status().is_success(), "无法保留已验证的站点会话");
         if let Some(tx) = events {
             let _ = tx.send(Event::default().event("verification_resolved").data(id.to_string())).await;
         }

@@ -36,8 +36,10 @@ export function searchBookMultiSSE(params: {
   query.set('foreground', operation.id)
   const source = new EventSource('/reader3/searchBookMultiSSE?' + query.toString())
   const close = source.close.bind(source)
+  let finished = false
+  source.addEventListener('end', () => { finished = true })
   source.close = () => {
-    operation.stop()
+    operation.stop(!finished)
     close()
   }
   return source
