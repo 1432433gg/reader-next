@@ -45,6 +45,18 @@ const site = createServer(async (req, res) => {
     return res.end(`<main><${emptyTag}>没有找到相关书籍</${emptyTag}></main>`)
   }
   if (path === '/slow') return setTimeout(() => res.end('ready'), 3500)
+  if (path.startsWith('/header/')) {
+    const home = '<a href="/">示例书城</a>'
+    const headers = {
+      header: `<header>${home}</header>`,
+      banner: `<div role="banner">${home}</div>`,
+      links: `${home}<a rel="up" href="/toc">章节列表</a>`,
+    }
+    const chapter = '<article id="chapter"><h1>第一章</h1><nav><a href="/next">下一章</a></nav></article>'
+    const paragraph = '<p>春日山谷，微風輕拂樹梢。</p>'
+    return res.end(`<!doctype html><body>${headers[path.split('/')[2]]}${chapter}
+      <script>setTimeout(()=>document.querySelector("article").insertAdjacentHTML("beforeend",${JSON.stringify(paragraph)}),2600)</script></body>`)
+  }
   if (path.startsWith('/body/')) {
     const [, , marker, timing] = path.split('/')
     const cls = marker === 'wrapper' ? ' class="sponsored"' : ''
@@ -198,22 +210,28 @@ try {
           }))
         }
         unlabeled = undefined
+        async function freshChapter(path) {
+          hits = []
+          const start = Date.now()
+          const body = await call('getBookContent',{
+            bookUrl:bookSourceUrl+'/book',chapterUrl:bookSourceUrl+path,bookSourceUrl,refresh:1,
+          },randomUUID())
+          assert.equal(body.trim(),'春日山谷，微風輕拂樹梢。')
+          const requests = hits.filter(h=>h[1]!=='/favicon.ico')
+          assert.deepEqual(requests,[['GET',path,'']])
+          return {edition,wait:0,ms:Date.now()-start,body:body.trim(),requests}
+        }
+        // Each fresh URL starts with site navigation and an empty chapter.
+        for (const tag of ['header','banner','links']) {
+          const result = await freshChapter('/header/'+tag)
+          console.log('PASS header',JSON.stringify({tag,...result}))
+        }
         // No main landmark. The source's p@text rule must see the real sibling
         // paragraph even when the promotion marker is only on the nested link.
         for (const marker of ['link','wrapper']) {
           for (const timing of ['static','delayed']) {
-            const path = `/body/${marker}/${timing}`
-            hits = []
-            const start = Date.now()
-            const body = await call('getBookContent',{
-              bookUrl:bookSourceUrl+'/book',chapterUrl:bookSourceUrl+path,bookSourceUrl,refresh:1,
-            },randomUUID())
-            assert.equal(body.trim(),'春日山谷，微風輕拂樹梢。')
-            const requests = hits.filter(h=>h[1]!=='/favicon.ico')
-            assert.deepEqual(requests,[['GET',path,'']])
-            console.log('PASS body',JSON.stringify({
-              edition,marker,timing,wait:0,ms:Date.now()-start,body:body.trim(),requests,
-            }))
+            const result = await freshChapter(`/body/${marker}/${timing}`)
+            console.log('PASS body',JSON.stringify({marker,timing,...result}))
           }
         }
         challenge = true
