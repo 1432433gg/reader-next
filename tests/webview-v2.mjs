@@ -45,6 +45,14 @@ const site = createServer(async (req, res) => {
     return res.end(`<main><${emptyTag}>没有找到相关书籍</${emptyTag}></main>`)
   }
   if (path === '/slow') return setTimeout(() => res.end('ready'), 3500)
+  if (path.startsWith('/body/')) {
+    const [, , marker, timing] = path.split('/')
+    const cls = marker === 'wrapper' ? ' class="sponsored"' : ''
+    const paragraph = '<p>春日山谷，微風輕拂樹梢。</p>'
+    const content = timing === 'static' ? paragraph :
+      `<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",${JSON.stringify(paragraph)}),1200)</script>`
+    return res.end(`<!doctype html><body><article${cls}><a rel="sponsored" href="/promo">广告</a></article>${content}</body>`)
+  }
   if (unlabeled && (path === '/search' || path === '/one')) {
     const search = path === '/search'
     const ad = search ? '<a class="banner" aria-label="广告" href="/promo">广告</a>' :
@@ -190,6 +198,24 @@ try {
           }))
         }
         unlabeled = undefined
+        // No main landmark. The source's p@text rule must see the real sibling
+        // paragraph even when the promotion marker is only on the nested link.
+        for (const marker of ['link','wrapper']) {
+          for (const timing of ['static','delayed']) {
+            const path = `/body/${marker}/${timing}`
+            hits = []
+            const start = Date.now()
+            const body = await call('getBookContent',{
+              bookUrl:bookSourceUrl+'/book',chapterUrl:bookSourceUrl+path,bookSourceUrl,refresh:1,
+            },randomUUID())
+            assert.equal(body.trim(),'春日山谷，微風輕拂樹梢。')
+            const requests = hits.filter(h=>h[1]!=='/favicon.ico')
+            assert.deepEqual(requests,[['GET',path,'']])
+            console.log('PASS body',JSON.stringify({
+              edition,marker,timing,wait:0,ms:Date.now()-start,body:body.trim(),requests,
+            }))
+          }
+        }
         challenge = true
         await assert.rejects(call('searchBook',search),/验证/)
         assert.equal(await call('webviewPending',randomUUID()),null)
