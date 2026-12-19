@@ -78,7 +78,7 @@ const source = {
   bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
   searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture'}),
   // The sponsored article is still in the returned HTML, outside the book list.
-  ruleSearch: { bookList:'main article', name:'a@text', bookUrl:'a@href' },
+  ruleSearch: { bookList:'main@article', name:'a@text', bookUrl:'a@href' },
   ruleBookInfo: { name:'h1@text', tocUrl:'.catalog@href' },
   ruleToc: { chapterList:'article', chapterName:'a@text', chapterUrl:'a@href' },
   ruleContent: { content:'p@text' },
