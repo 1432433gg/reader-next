@@ -51,6 +51,10 @@ const site = createServer(async (req, res) => {
       '<a href="/promo"><img alt="广告" width="48" height="28" src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E"></a>'
     const result = search ? '<article><a href="/book">简体與繁體书名</a></article>' : '<p>春日山谷，微風輕拂樹梢。</p>'
     const insert = 'document.getElementById("result").innerHTML=' + JSON.stringify(result)
+    if (unlabeled === 'article' || unlabeled === 'div') {
+      const sponsor = `<${unlabeled} class="sponsored"><a rel="sponsored" href="/promo">广告</a></${unlabeled}>`
+      return res.end(`<!doctype html>${sponsor}<main id="result"></main><script>setTimeout(()=>${insert},1200)</script>`)
+    }
     const script = unlabeled === 'fetch' ? `fetch("/slow").then(r=>r.text()).then(()=>${insert})` :
       `setTimeout(()=>${insert},2600)`
     return res.end(`<main>${ad}<div id="result"></div><script>${script}</script></main>`)
@@ -73,7 +77,8 @@ const bookSourceUrl = await listen(site, tunnel ? '192.0.2.1' : '127.0.0.1')
 const source = {
   bookSourceUrl, bookSourceName: 'WebView v2 fixture', enabled: true,
   searchUrl: '/search,' + JSON.stringify({method:'POST', body:'q=fixture'}),
-  ruleSearch: { bookList:'article', name:'a@text', bookUrl:'a@href' },
+  // The sponsored article is still in the returned HTML, outside the book list.
+  ruleSearch: { bookList:'main article', name:'a@text', bookUrl:'a@href' },
   ruleBookInfo: { name:'h1@text', tocUrl:'.catalog@href' },
   ruleToc: { chapterList:'article', chapterName:'a@text', chapterUrl:'a@href' },
   ruleContent: { content:'p@text' },
@@ -159,7 +164,7 @@ try {
         emptyTag = undefined
         // Exercise the review pages without an explicit wait or any loading
         // label. Count the initiating document separately from its own fetch.
-        for (unlabeled of ['fetch','timer']) {
+        for (unlabeled of ['fetch','timer','article','div']) {
           hits = []
           const start = Date.now()
           const results = await call('searchBook',search,randomUUID())
@@ -179,7 +184,8 @@ try {
           assert.deepEqual(hits.filter(h=>h[1]==='/one'),[['GET','/one','']])
           assert.equal(hits.filter(h=>h[1]==='/slow').length,2*pending)
           console.log('PASS unlabeled',JSON.stringify({
-            edition,mode:unlabeled,wait:0,searchMs,chapterMs,title:results[0].name,body:body.trim(),
+            edition,mode:unlabeled,wait:0,searchMs,chapterMs,title:results[0].name,
+            bookPath:new URL(results[0].bookUrl).pathname,body:body.trim(),
             requests:hits.filter(h=>h[1]!=='/favicon.ico').map(h=>h.slice(0,2)),
           }))
         }
