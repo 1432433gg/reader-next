@@ -1,0 +1,66 @@
+name: Check paired desktop Reader and Full
+on:
+  push:
+    branches: [codex/verify-webview-v2]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cb1ca6d3a2e7f292a423b7c4a711767b0c2ca6e6
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: 1432433gg/webview-next
+          ref: fe0984a4e6de4591c5f603af1c77316ae01d6778
+          path: renderer
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: webview-v2-${{ matrix.check }}-${{ hashFiles('Cargo.lock') }}-r1
+      - name: Run Chromium against paired services and disposable local forms
+        run: |
+          set -eu
+          git rev-parse HEAD
+          git -C renderer rev-parse HEAD
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          (cd renderer && npm ci && npm run build && npx playwright install --with-deps chromium) &
+          pw=$!
+          (cd frontend && npm ci && npm run build) &
+          ui=$!
+          cargo build --locked
+          wait "$pw"
+          wait "$ui"
+          export WEBVIEW_INTERACTIVE_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$WEBVIEW_INTERACTIVE_TOKEN"
+          echo 'aW1wb3J0IHsgY2hyb21pdW0gfSBmcm9tICcuL3JlbmRlcmVyL25vZGVfbW9kdWxlcy9wbGF5d3JpZ2h0L2luZGV4Lm1qcycKaW1wb3J0IHsgUmVuZGVyZXIgfSBmcm9tICcuL3JlbmRlcmVyL2Rpc3QvcmVuZGVyL3JlbmRlcmVyLmpzJwppbXBvcnQgeyBjcmVhdGVSZW5kZXJTZXJ2ZXIgfSBmcm9tICcuL3JlbmRlcmVyL2Rpc3QvYXBwL3NlcnZlci5qcycKaW1wb3J0IHsgb25jZSB9IGZyb20gJ25vZGU6ZXZlbnRzJwppbXBvcnQgeyBjcmVhdGVTZXJ2ZXIgfSBmcm9tICdub2RlOmh0dHAnCmltcG9ydCB7IHNwYXduIH0gZnJvbSAnbm9kZTpjaGlsZF9wcm9jZXNzJwppbXBvcnQgeyBta2R0ZW1wLCBta2Rpciwgcm0gfSBmcm9tICdub2RlOmZzL3Byb21pc2VzJwppbXBvcnQgeyByZXNvbHZlIH0gZnJvbSAnbm9kZTpwYXRoJwppbXBvcnQgeyB0bXBkaXIgfSBmcm9tICdub2RlOm9zJwppbXBvcnQgYXNzZXJ0IGZyb20gJ25vZGU6YXNzZXJ0L3N0cmljdCcKaW1wb3J0IHsgc2V0VGltZW91dCBhcyBzbGVlcCB9IGZyb20gJ25vZGU6dGltZXJzL3Byb21pc2VzJwoKY29uc3QgbGlzdGVuPWFzeW5jIHM9PntzLmxpc3RlbigwLCcxMjcuMC4wLjEnKTthd2FpdCBvbmNlKHMsJ2xpc3RlbmluZycpO3JldHVybiAnaHR0cDovLzEyNy4wLjAuMTonK3MuYWRkcmVzcygpLnBvcnR9CmNvbnN0IHRtcD1hd2FpdCBta2R0ZW1wKHRtcGRpcigpKycvZGVza3RvcC0nKQpjb25zdCBoaXRzPVtdCmNvbnN0IHNpdGU9Y3JlYXRlU2VydmVyKChyZXEscmVzKT0+ewogY29uc3QgcGF0aD1yZXEudXJsLnNwbGl0KCc/JylbMF0KIGlmKHBhdGg9PT0nL2Zhdmljb24uaWNvJylyZXR1cm4gcmVzLndyaXRlSGVhZCg0MDQpLmVuZCgpCiBoaXRzLnB1c2goW3JlcS5tZXRob2QscGF0aF0pCiByZXMuc2V0SGVhZGVyKCdDb250ZW50LVR5cGUnLCd0ZXh0L2h0bWw7Y2hhcnNldD11dGYtOCcpCiBpZihbJy9zZWFyY2gnLCcvb25lJ10uaW5jbHVkZXMocGF0aCkpewogIHJlcy53cml0ZUhlYWQoNDAzLHsnY2YtbWl0aWdhdGVkJzonY2hhbGxlbmdlJ30pCiAgcmV0dXJuIHJlcy5lbmQoJzxmb3JtIGFjdGlvbj0iL2FjY2VwdGVkJytwYXRoKyciPjxidXR0b24gc3R5bGU9InBvc2l0aW9uOmZpeGVkO2xlZnQ6MjBweDt0b3A6NTBweDt3aWR0aDoyNDBweDtoZWlnaHQ6MTAwcHgiPuWQiOaIkOmhtemdoua1i+ivleaMiemSrjwvYnV0dG9uPjwvZm9ybT4nKQogfQogY29uc3QgaHRtbD17CiAnL2FjY2VwdGVkL3NlYXJjaCc6JzxhcnRpY2xlPjxzcGFuPueugOS9k+S5puWQjeiIh+e5gemrlOabuOWQjTwvc3Bhbj48YSBocmVmPSIvYm9vayI+6K+m5oOFPC9hPjwvYXJ0aWNsZT4nLAogJy9ib29rJzonPGgxPueugOS9k+S5puWQjeiIh+e5gemrlOabuOWQjTwvaDE+PGEgY2xhc3M9ImNhdGFsb2ciIGhyZWY9Ii90b2MiPuebruW9lTwvYT4nLAogJy90b2MnOic8YXJ0aWNsZT48YSBocmVmPSIvb25lIj7nrKzkuIDnq6A8L2E+PC9hcnRpY2xlPicsCiAnL2FjY2VwdGVkL29uZSc6JzxwPuaYpemjjuWQuei/h+Wxseiwt++8jOmBoOaWueeHiOeBq+a8uOaYjuOAgjwvcD4nCiB9W3BhdGhdCiBpZighaHRtbClyZXR1cm4gcmVzLndyaXRlSGVhZCg0MDQpLmVuZCgpCiByZXMuZW5kKCc8bWFpbj48YSBocmVmPSIvcHJvbW8iPuW5v+WRijwvYT48ZGl2IGlkPSJyZXN1bHQiPuWKoOi9veS4reKApjwvZGl2PjwvbWFpbj48c2NyaXB0PnNldFRpbWVvdXQoKCk9PmRvY3VtZW50LnF1ZXJ5U2VsZWN0b3IoIiNyZXN1bHQiKS5pbm5lckhUTUw9JytKU09OLnN0cmluZ2lmeShodG1sKSsnLDE4MDApPC9zY3JpcHQ+JykKfSkKY29uc3Qgb3JpZ2luPWF3YWl0IGxpc3RlbihzaXRlKQpjb25zdCBzb3VyY2U9e2Jvb2tTb3VyY2VVcmw6b3JpZ2luLGJvb2tTb3VyY2VOYW1lOifmtYvor5XkuabmupAnLGVuYWJsZWQ6dHJ1ZSwKIHNlYXJjaFVybDonL3NlYXJjaCwnK0pTT04uc3RyaW5naWZ5KHttZXRob2Q6J1BPU1QnLGJvZHk6J3E9Zml4dHVyZSd9KSwKIHJ1bGVTZWFyY2g6e2Jvb2tMaXN0OidhcnRpY2xlJyxuYW1lOidzcGFuQHRleHQnLGJvb2tVcmw6J2FAaHJlZid9LAogcnVsZUJvb2tJbmZvOntuYW1lOidoMUB0ZXh0Jyx0b2NVcmw6Jy5jYXRhbG9nQGhyZWYnfSxydWxlVG9jOntjaGFwdGVyTGlzdDonYXJ0aWNsZScsY2hhcHRlck5hbWU6J2FAdGV4dCcsY2hhcHRlclVybDonYUBocmVmJ30scnVsZUNvbnRlbnQ6e2NvbnRlbnQ6J3BAdGV4dCd9fQpjb25zdCByZW5kZXJlcj1uZXcgUmVuZGVyZXIoMTIwMDAsNCx1bmRlZmluZWQsdW5kZWZpbmVkLHVuZGVmaW5lZCwnZnVsbCcpCmNvbnN0IHNlcnZpY2U9Y3JlYXRlUmVuZGVyU2VydmVyKHJlbmRlcmVyLDEyMDAwLHByb2Nlc3MuZW52LldFQlZJRVdfSU5URVJBQ1RJVkVfVE9LRU4pCmNvbnN0IGVuZHBvaW50PWF3YWl0IGxpc3RlbihzZXJ2aWNlKQpjb25zdCBwb3J0PWNyZWF0ZVNlcnZlcigpLCByZWFkZXI9YXdhaXQgbGlzdGVuKHBvcnQpCmF3YWl0IG5ldyBQcm9taXNlKG9rPT5wb3J0LmNsb3NlKG9rKSkKY29uc3QgY2hpbGQ9c3Bhd24ocmVzb2x2ZSgndGFyZ2V0L2RlYnVnL3JlYWRlci1uZXh0JyksW10se2N3ZDp0bXAsZW52OnsuLi5wcm9jZXNzLmVudixXRUJfUk9PVDpyZXNvbHZlKCdmcm9udGVuZC9kaXN0JyksU0VSVkVSX1BPUlQ6bmV3IFVSTChyZWFkZXIpLnBvcnQsU0VSVkVSX0hPU1Q6JzEyNy4wLjAuMScsU0VDVVJFOidmYWxzZScsU1RPUkFHRV9ESVI6J3N0b3JhZ2UnLERBVEFCQVNFX1VSTDonc3FsaXRlOnN0b3JhZ2UvcmVhZGVyLmRiP21vZGU9cndjJyxSRU1PVEVfV0VCVklFV19VUkw6ZW5kcG9pbnQsQ0hBUFRFUl9VUERBVEVfSU5URVJWQUxfSE9VUlM6JzAnfSxzdGRpbzonaWdub3JlJ30pCmNvbnN0IGJyb3dzZXI9YXdhaXQgY2hyb21pdW0ubGF1bmNoKHtjaHJvbWl1bVNhbmRib3g6dHJ1ZSxjaGFubmVsOidjaHJvbWl1bSd9KQpjb25zdCBwYWdlPWF3YWl0IGJyb3dzZXIubmV3UGFnZSh7dmlld3BvcnQ6e3dpZHRoOjEyODAsaGVpZ2h0OjkwMH19KQpjb25zdCBjb250cm9scz1bXQpwYWdlLm9uKCdyZXF1ZXN0JyxyPT57aWYoci51cmwoKS5lbmRzV2l0aCgnL3dlYnZpZXdWZXJpZmljYXRpb24nKSl7Y29uc3Qge2FjdGlvbixpbnB1dH09ci5wb3N0RGF0YUpTT04oKTtpZihhY3Rpb24hPT0nZnJhbWUnKWNvbnRyb2xzLnB1c2goW2FjdGlvbixpbnB1dD8ua2luZCxpbnB1dD8ueCxpbnB1dD8ueV0pfX0pCnBhZ2Uuc2V0RGVmYXVsdFRpbWVvdXQoMjUwMDApCmF3YWl0IG1rZGlyKCdzaG90cycse3JlY3Vyc2l2ZTp0cnVlfSkKY29uc3Qgc2hvdD1rPT5wYWdlLnNjcmVlbnNob3Qoe3BhdGg6J3Nob3RzLycraysnLnBuZyd9KQpjb25zdCBidXR0b249bmFtZT0+cGFnZS5nZXRCeVJvbGUoJ2J1dHRvbicse25hbWUsZXhhY3Q6dHJ1ZX0pCmFzeW5jIGZ1bmN0aW9uIGNhbGwob3AsYm9keSl7CiBjb25zdCByZXNwPWF3YWl0IGZldGNoKHJlYWRlcisnL3JlYWRlcjMvJytvcCx7bWV0aG9kOidQT1NUJyxoZWFkZXJzOnsnQ29udGVudC1UeXBlJzonYXBwbGljYXRpb24vanNvbid9LGJvZHk6SlNPTi5zdHJpbmdpZnkoYm9keSl9KQogY29uc3QgcmVzdWx0PWF3YWl0IHJlc3AuanNvbigpCiBhc3NlcnQub2socmVzdWx0LmlzU3VjY2VzcyxvcCsnICcrcmVzdWx0LmVycm9yTXNnKQogcmV0dXJuIHJlc3VsdC5kYXRhCn0KdHJ5ewogZm9yKGxldCBpPTA7aTwxMDA7aSsrKXsKICBpZihhd2FpdCBmZXRjaChyZWFkZXIrJy9oZWFsdGgnKS50aGVuKHI9PnIub2ssKCk9PmZhbHNlKSlicmVhawogIGF3YWl0IHNsZWVwKDEwMCkKIH0KIGF3YWl0IGNhbGwoJ3NhdmVCb29rU291cmNlJyxzb3VyY2UpCiBhc3NlcnQuZXF1YWwoKGF3YWl0IGNhbGwoJ3dlYnZpZXdQcmVmZXJlbmNlJyx7Ym9va1NvdXJjZVVybDpvcmlnaW4sZm9yY2U6dHJ1ZX0pKS5lZGl0aW9uLCdmdWxsJykKIGF3YWl0IHBhZ2UuZ290byhyZWFkZXIpCiBjb25zdCBib3g9cGFnZS5nZXRCeVBsYWNlaG9sZGVyKCfmkJzntKLkuabnsY0uLi4nKQogYXdhaXQgYm94LmZpbGwoJ+eugOS9k+S5puWQjScpCiBhd2FpdCBib3gucHJlc3MoJ0VudGVyJykKIGZvcihjb25zdCBzdGFnZSBvZiBbJ3NlYXJjaCcsJ29uZSddKXsKICBjb25zdCBpbWc9cGFnZS5sb2NhdG9yKCcudmVyaWZpY2F0aW9uLXZpZXdwb3J0IGltZycpCiAgYXdhaXQgaW1nLndhaXRGb3IoKQogIGF3YWl0IGJ1dHRvbign5YWo5bGPJykuY2xpY2soKQogIGF3YWl0IGJ1dHRvbign5pS+5aSnJykuY2xpY2soKQogIGF3YWl0IGJ1dHRvbign5Yi35paw55S76Z2iJykuY2xpY2soKQogIGF3YWl0IHNsZWVwKDYwMCkKICBhd2FpdCBzaG90KHN0YWdlKQogIGNvbnN0IHJlY3Q9YXdhaXQgaW1nLmJvdW5kaW5nQm94KCkKICBhd2FpdCBwYWdlLm1vdXNlLmNsaWNrKHJlY3QueCtyZWN0LndpZHRoKjAuMzMscmVjdC55K3JlY3QuaGVpZ2h0KjAuMTYpCiAgZm9yKGxldCBpPTA7aTw2MCYmIWhpdHMuc29tZShoPT5oWzFdPT09Jy9hY2NlcHRlZC8nK3N0YWdlKTtpKyspYXdhaXQgc2xlZXAoMTAwKQogIGFzc2VydC5lcXVhbChoaXRzLmZpbHRlcihoPT5oWzFdPT09Jy9hY2NlcHRlZC8nK3N0YWdlKS5sZW5ndGgsMSkKICBhd2FpdCBidXR0b24oc3RhZ2U9PT0nc2VhcmNoJz8n57un57ut5pCc57SiJzon57un57ut6K+75Y+W56ug6IqCJykuY2xpY2soKQogIGlmKHN0YWdlPT09J3NlYXJjaCcpewogICBjb25zdCBjYXJkPXBhZ2UubG9jYXRvcignW2RhdGEtYm9vay11cmwkPSIvYm9vayJdIC5ib29rLWNhcmQnKQogICBhd2FpdCBjYXJkLmZpcnN0KCkud2FpdEZvcigpCiAgIGFzc2VydC5lcXVhbChhd2FpdCBjYXJkLmNvdW50KCksMSkKICAgYXdhaXQgc2hvdCgncmVzdWx0JykKICAgYXdhaXQgY2FyZC5maXJzdCgpLmNsaWNrKCkKICB9CiB9CiBhd2FpdCBwYWdlLmdldEJ5VGV4dCgn5pil6aOO5ZC56L+H5bGx6LC3Jyx7ZXhhY3Q6ZmFsc2V9KS5maXJzdCgpLndhaXRGb3IoKQogYXdhaXQgc2hvdCgncmVzdW1lZCcpCiBhc3NlcnQuZXF1YWwoaGl0cy5maWx0ZXIoaD0+aFswXT09PSdQT1NUJyYmaFsxXT09PScvc2VhcmNoJykubGVuZ3RoLDEpCiBhc3NlcnQuZXF1YWwoaGl0cy5maWx0ZXIoaD0+aFsxXT09PScvb25lJykubGVuZ3RoLDEpCiBhc3NlcnQuZXF1YWwoY29udHJvbHMuZmlsdGVyKGM9PmNbMF09PT0nY29udGludWUnKS5sZW5ndGgsMikKIGNvbnNvbGUubG9nKCdQQVNTIGRlc2t0b3AnLGJyb3dzZXIudmVyc2lvbigpLCdGdWxsIHBhaXJlZCBzeW50aGV0aWMgY2xpY2tzIGFmdGVyIHpvb20sIHNlYXJjaCBhbmQgY2hhcHRlciBlYWNoIHJlc3VtZWQgb25jZScpCn1jYXRjaChlKXsKIGF3YWl0IHNob3QoJ2Vycm9yJykKIGNvbnNvbGUubG9nKChhd2FpdCBwYWdlLmxvY2F0b3IoJ2JvZHknKS5pbm5lclRleHQoKSkuc2xpY2UoMCwzNDApKQogdGhyb3cgZQp9ZmluYWxseXsKIGNvbnNvbGUubG9nKHtoaXRzLGNvbnRyb2xzfSkKIGF3YWl0IGJyb3dzZXIuY2xvc2UoKQogY2hpbGQua2lsbCgpCiBhd2FpdCByZW5kZXJlci5jbG9zZSgpCiBmb3IoY29uc3QgcyBvZiBbc2VydmljZSxzaXRlXSl7cy5jbG9zZUFsbENvbm5lY3Rpb25zKCk7cy5jbG9zZSgpfQogYXdhaXQgcm0odG1wLHtyZWN1cnNpdmU6dHJ1ZSxmb3JjZTp0cnVlfSkKfQ0K' | base64 -d > desktop.mjs
+          sha256sum desktop.mjs
+          timeout 180 node desktop.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop
+          path: shots
+          retention-days: 3
+
