@@ -727,27 +727,20 @@ impl BookService {
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
         let mut seen_chapter_urls = std::collections::HashSet::new();
-        let mut chapter_index = 0i32;
-
-        // Fetch first page
-        let (chapters, next_urls) = load(toc_url.to_owned()).await?;
-
-        visited_page_urls.insert(webview_link_identity(toc_url).to_string());
-
-        // Add first page chapters with deduplication
-        for ch in chapters {
-            if seen_chapter_urls.contains(webview_link_identity(&ch.url)) {
-                continue;
+        // Page-local positions change during merging. Keep all parser metadata,
+        // including access flags, on the first occurrence of each chapter.
+        let mut append_page = |chapters: Vec<BookChapter>| {
+            for mut chapter in chapters {
+                if seen_chapter_urls.insert(webview_link_identity(&chapter.url).to_owned()) {
+                    chapter.index = all_chapters.len() as i32;
+                    all_chapters.push(chapter);
+                }
             }
-            seen_chapter_urls.insert(webview_link_identity(&ch.url).to_owned());
-            all_chapters.push(BookChapter {
-                title: ch.title,
-                url: ch.url,
-                index: chapter_index,
-                ..Default::default()
-            });
-            chapter_index += 1;
-        }
+        };
+
+        let (chapters, next_urls) = load(toc_url.to_owned()).await?;
+        visited_page_urls.insert(webview_link_identity(toc_url).to_string());
+        append_page(chapters);
 
         // Determine how to handle pagination
         // Filter out already visited URLs
@@ -766,19 +759,7 @@ impl BookService {
 
                 let (chapters, _) = load(url.to_owned()).await?;
 
-                for ch in chapters {
-                    if seen_chapter_urls.contains(webview_link_identity(&ch.url)) {
-                        continue;
-                    }
-                    seen_chapter_urls.insert(webview_link_identity(&ch.url).to_owned());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
-                    chapter_index += 1;
-                }
+                append_page(chapters);
             }
         } else if pending_urls.len() == 1 {
             // Single next page link - follow sequentially
@@ -791,19 +772,7 @@ impl BookService {
 
                 let (chapters, next_urls) = load(current_url.to_owned()).await?;
 
-                for ch in chapters {
-                    if seen_chapter_urls.contains(webview_link_identity(&ch.url)) {
-                        continue;
-                    }
-                    seen_chapter_urls.insert(webview_link_identity(&ch.url).to_owned());
-                    all_chapters.push(BookChapter {
-                        title: ch.title,
-                        url: ch.url,
-                        index: chapter_index,
-                        ..Default::default()
-                    });
-                    chapter_index += 1;
-                }
+                append_page(chapters);
 
                 // Get next page
                 let next = next_urls
@@ -2435,6 +2404,55 @@ mod tests {
             storage_dir.to_str().unwrap(),
         );
         (service, storage_dir)
+    }
+
+    #[tokio::test]
+    async fn catalog_merge_preserves_flags_and_first_metadata_across_pages() {
+        let (service, _) = test_book_service("catalog-merge");
+        for dropdown in [false, true] {
+            let (chapters, _) = service
+                .read_catalog_pages("https://example.org/toc/1", |url| async move {
+                    let page = url.rsplit('/').next().unwrap().parse::<i32>().unwrap();
+                    let mut rows = vec![BookChapter {
+                        title: format!("Chapter {page}"),
+                        url: format!("https://example.org/read/{page}"),
+                        index: 0,
+                        tag: Some(format!("tag-{page}")),
+                        is_vip: page != 2,
+                        is_pay: page == 2,
+                        is_volume: page == 3,
+                        ..Default::default()
+                    }];
+                    if page > 1 {
+                        rows.push(BookChapter {
+                            url: "https://example.org/read/1".into(),
+                            ..Default::default()
+                        });
+                    }
+                    let next = match (dropdown, page) {
+                        (true, 1) => vec![2, 3],
+                        (false, 1 | 2) => vec![page + 1],
+                        _ => vec![],
+                    };
+                    let urls = next
+                        .into_iter()
+                        .map(|n| format!("https://example.org/toc/{n}"))
+                        .collect();
+                    Ok((rows, urls))
+                })
+                .await
+                .unwrap();
+            assert_eq!(chapters.len(), 3);
+            for (i, ch) in chapters.iter().enumerate() {
+                assert_eq!(ch.index, i as i32);
+                assert_eq!(ch.title, format!("Chapter {}", i + 1));
+                assert_eq!(ch.tag, Some(format!("tag-{}", i + 1)));
+                assert_eq!(
+                    (ch.is_vip, ch.is_pay, ch.is_volume),
+                    (i != 1, i == 1, i == 2)
+                );
+            }
+        }
     }
 
     #[tokio::test]
