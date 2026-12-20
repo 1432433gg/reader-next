@@ -45,16 +45,22 @@ const site = createServer(async (req, res) => {
     return res.end(`<main><${emptyTag}>没有找到相关书籍</${emptyTag}></main>`)
   }
   if (path === '/slow') return setTimeout(() => res.end('ready'), 3500)
-  if (path.startsWith('/header/')) {
+  if (path.startsWith('/header/') || path.startsWith('/control/')) {
     const home = '<a href="/">示例书城</a>'
     const headers = {
       header: `<header>${home}</header>`,
       banner: `<div role="banner">${home}</div>`,
       links: `${home}<a rel="up" href="/toc">章节列表</a>`,
     }
-    const chapter = '<article id="chapter"><h1>第一章</h1><nav><a href="/next">下一章</a></nav></article>'
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M6 3L14 10L6 17" stroke="black" fill="none"/></svg>'
+    const next = '<a href="/next" rel="next" aria-label="下一章">下一章'
+    const icon = next + `<img width="20" height="20" alt="下一章" src="data:image/svg+xml,${encodeURIComponent(svg)}"></a>`
+    const controls = {icon, text:next+'</a>', nav:`<nav>${icon}</nav>`}
+    const tag = path.split('/')[2]
+    const control = controls[tag] ?? '<nav><a href="/next">下一章</a></nav>'
+    const chapter = `<article id="chapter"><h1>第一章</h1>${control}</article>`
     const paragraph = '<p>春日山谷，微風輕拂樹梢。</p>'
-    return res.end(`<!doctype html><body>${headers[path.split('/')[2]]}${chapter}
+    return res.end(`<!doctype html><body>${headers[tag] ?? ''}${chapter}
       <script>setTimeout(()=>document.querySelector("article").insertAdjacentHTML("beforeend",${JSON.stringify(paragraph)}),2600)</script></body>`)
   }
   if (path.startsWith('/body/')) {
@@ -225,6 +231,10 @@ try {
         for (const tag of ['header','banner','links']) {
           const result = await freshChapter('/header/'+tag)
           console.log('PASS header',JSON.stringify({tag,...result}))
+        }
+        for (const tag of ['icon','text','nav']) {
+          const result = await freshChapter('/control/'+tag)
+          console.log('PASS control',JSON.stringify({tag,...result}))
         }
         // No main landmark. The source's p@text rule must see the real sibling
         // paragraph even when the promotion marker is only on the nested link.
