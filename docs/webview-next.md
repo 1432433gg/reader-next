@@ -26,6 +26,18 @@ GET /health checks process availability only. The source overview in Reader show
 
 ## Source routing
 
-In the saved source overview, 跟随书源规则 uses the existing HTTP path and marked webView requests. 强制 WebView sends compatible source pages through the renderer, including subsequent catalog and content pages. Select the first option to reset. This setting is separate from the source definition. Requests requiring a proxy, server selection, response type, non-UTF-8 encoding or GET body report an error. URL webJs and webViewDelayTime run at the renderer. Chapter rule webJs remains in Reader. Sessions stay in renderer memory.
+In the saved source overview, 跟随书源规则 uses the existing HTTP path and marked webView requests. 强制 WebView sends compatible source pages through the renderer, including subsequent catalog and content pages. Select the first option to reset. This setting is separate from the source definition. Requests requiring a proxy, server selection, response type or GET body report an error. URL webJs and webViewDelayTime run at the renderer. Chapter rule webJs remains in Reader. Sessions stay in renderer memory.
+
+### GBK form search
+
+WebView accepts UTF-8 requests and a prepared GBK form POST. Other non-UTF-8 requests remain unsupported in WebView. For a source that expects GBK, a declarative search rule can use the following format.
+
+```text
+/search,{"method":"POST","charset":"gbk","retry":0,"body":"searchkey={{key}}&searchtype=all"}
+```
+
+Use the default form media type or set `Content-Type` to `application/x-www-form-urlencoded` with a compatible charset. Supply the raw keyword. Reader encodes names and values once before choosing direct HTTP, Lite, Full or the verification workspace. In the static template, `+` represents a space and `%2B` a literal plus. In the keyword, `+` and `%` are always data. Invalid static escapes, conflicting charsets and characters outside GBK stop the request before dispatch.
+
+Reader disables automatic retries for these forms. Direct HTTP decodes the response using a valid response charset, then HTML meta, then GBK. Browser-rendered pages already contain Unicode text.
 
 To disable rendering, reset forced sources, start Reader without the overlay and unset REMOTE_WEBVIEW_URL. Keep all Reader data. See [interaction](webview-verification.md).
