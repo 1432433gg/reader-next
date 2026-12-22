@@ -172,9 +172,7 @@ impl BookService {
         spec.web_view |= force;
         self.apply_source_cookie(user, source, &mut spec).await;
         let renderer = self.remote_webview.as_ref().filter(|_| spec.web_view);
-        if renderer.is_some() && (spec.proxy.is_some() || spec.server_id.is_some() || spec.response_type.is_some()
-            || spec.charset.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case("utf-8"))
-            || (spec.method == crate::crawler::fetcher::HttpMethod::GET && spec.body.is_some())) {
+        if renderer.is_some() && !spec.webview_compatible() {
             return Err(AppError::Upstream("WebView 不支持该请求的代理、编码、响应类型或 GET 请求体".into()));
         }
         let validate = |mut page: FetchResponse| {

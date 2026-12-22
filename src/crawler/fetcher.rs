@@ -25,6 +25,9 @@ pub struct RequestSpec {
     pub retry: usize,
     pub response_type: Option<String>,
     pub charset: Option<String>,
+    // Only the URL analyzer can mark a form as prepared. Never trust serialized input.
+    #[serde(skip)]
+    pub(crate) gbk_form: bool,
     pub proxy: Option<String>,
     pub server_id: Option<i64>,
     pub web_view: bool,
@@ -42,12 +45,23 @@ impl Default for RequestSpec {
             retry: 2,
             response_type: None,
             charset: None,
+            gbk_form: false,
             proxy: None,
             server_id: None,
             web_view: false,
             web_js: None,
             web_view_delay_time: 0,
         }
+    }
+}
+
+impl RequestSpec {
+    pub(crate) fn webview_compatible(&self) -> bool {
+        self.proxy.is_none()
+            && self.server_id.is_none()
+            && self.response_type.is_none()
+            && (self.gbk_form || self.charset.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("utf-8")))
+            && !(self.method == HttpMethod::GET && self.body.is_some())
     }
 }
 
@@ -137,6 +151,8 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
                     .unwrap_or(false)
                 {
                     hex::encode(&bytes)
+                } else if req.gbk_form {
+                    decode_form_response(&bytes, content_type.as_deref())
                 } else {
                     decode_body(&bytes, req.charset.as_deref(), content_type.as_deref())
                 };
@@ -169,6 +185,31 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("fetch failed")))
+}
+
+fn decode_form_response(bytes: &[u8], content_type: Option<&str>) -> String {
+    fn encoding(label: String) -> Option<&'static Encoding> {
+        Encoding::for_label_no_replacement(label.trim().as_bytes())
+    }
+    let response = charset_from_content_type(content_type)
+        .and_then(encoding)
+        .or_else(|| {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+            let document = scraper::Html::parse_document(&head);
+            let selector = scraper::Selector::parse("meta").ok()?;
+            let mut tags = document.select(&selector);
+            tags.find_map(|tag| {
+                let meta = tag.value();
+                let label = meta.attr("charset").map(str::to_owned).or_else(|| {
+                    meta.attr("http-equiv")?
+                        .eq_ignore_ascii_case("content-type")
+                        .then(|| charset_from_content_type(meta.attr("content")))?
+                });
+                label.and_then(encoding)
+            })
+        })
+        .unwrap_or(encoding_rs::GBK);
+    response.decode(bytes).0.into_owned()
 }
 
 fn decode_body(bytes: &[u8], charset: Option<&str>, content_type: Option<&str>) -> String {
@@ -258,6 +299,15 @@ fn is_xml_response(content_type: Option<&str>, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_response_uses_valid_header_then_meta_then_gbk() {
+        let utf = "<meta charset='gbk'>三";
+        assert_eq!(decode_form_response(utf.as_bytes(), Some("text/html; charset=UTF-8")), utf);
+        let meta = "<meta http-equiv='Content-Type' content='text/html; charset=utf-8'>三";
+        assert_eq!(decode_form_response(meta.as_bytes(), Some("text/html; charset=unknown")), meta);
+        assert_eq!(decode_form_response(b"\xc8\xfd", None), "三");
+    }
 
     #[test]
     fn decode_body_uses_response_charset() {

@@ -1,3 +1,5 @@
+mod gbk_form;
+
 use crate::crawler::fetcher::{HttpMethod, RequestSpec};
 use crate::error::error::AppError;
 use crate::model::book_source::BookSource;
@@ -29,6 +31,9 @@ pub fn analyze_url(
         let mut header_spec = source_header_spec(source)?;
 
         rule_url = eval_url_js_segments(&rule_url, key, page, &source.book_source_url, &base_url)?;
+        let prepared = gbk_form::prepare(
+            &mut rule_url, &header_spec, key, page, &source.book_source_url, &base_url,
+        )?;
         rule_url = replace_inline_js(&rule_url, key, page, &source.book_source_url, &base_url)?;
         rule_url = replace_legacy_placeholders(&rule_url, key, page);
         let (url_part, options) = split_url_options(&rule_url);
@@ -95,7 +100,11 @@ pub fn analyze_url(
         }
 
         url = encode_get_query(&url, charset.as_deref());
-        if matches!(method, HttpMethod::POST) {
+        let gbk_form = prepared.is_some();
+        if gbk_form {
+            body = prepared;
+            retry = 0;
+        } else if matches!(method, HttpMethod::POST) {
             if let Some(raw_body) = body.take() {
                 if !has_header(&header_spec.headers, "content-type")
                     && matches!(serde_json::from_str::<Value>(&raw_body), Ok(Value::Object(_) | Value::Array(_)))
@@ -118,6 +127,7 @@ pub fn analyze_url(
             retry,
             response_type,
             charset,
+            gbk_form,
             proxy: header_spec.proxy,
             server_id,
             web_view,

@@ -1,6 +1,6 @@
 use super::{analyze_url, evaluate_login_check_js, BookService};
 use crate::crawler::{
-    fetcher::{FetchResponse, HttpMethod},
+    fetcher::FetchResponse,
     remote_webview::RemoteWebView,
 };
 use crate::error::error::AppError;
@@ -191,16 +191,13 @@ impl WorkspaceProbe<'_> {
         parse: impl FnOnce(FetchResponse) -> anyhow::Result<(T, bool)>,
     ) -> Result<T, AppError> {
         let mut spec = analyze_url(rule, keyword, 1, &self.source.book_source_url, self.source)
-            .map_err(|_| AppError::BadRequest("书源请求规则解析失败".into()))?;
-        if spec.proxy.is_some()
-            || spec.server_id.is_some()
-            || spec.response_type.is_some()
-            || spec
-                .charset
-                .as_ref()
-                .is_some_and(|value| !value.eq_ignore_ascii_case("utf-8"))
-            || (spec.method == HttpMethod::GET && spec.body.is_some())
-        {
+            .map_err(|err| match err {
+                AppError::BadRequest(message) if message.starts_with("GBK 表单") => {
+                    AppError::BadRequest(message)
+                }
+                _ => AppError::BadRequest("书源请求规则解析失败".into()),
+            })?;
+        if !spec.webview_compatible() {
             return Err(AppError::BadRequest(
                 "验证浏览器无法保留该请求的代理、编码、返回类型或请求体设置".into(),
             ));
