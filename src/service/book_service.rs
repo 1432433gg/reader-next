@@ -175,11 +175,14 @@ impl BookService {
         if renderer.is_some() && !spec.webview_compatible() {
             return Err(AppError::Upstream("WebView 不支持该请求的代理、编码、响应类型或 GET 请求体".into()));
         }
+        let gbk_form = spec.gbk_form;
         let validate = |mut page: FetchResponse| {
             anyhow::ensure!(!page.headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("cf-mitigated")
                 && v.trim().eq_ignore_ascii_case("challenge")), VERIFICATION_REQUIRED);
-            if renderer.is_some() {
+            if renderer.is_some() || gbk_form {
                 anyhow::ensure!(page.is_successful, "站点返回 HTTP {}", page.status);
+            }
+            if renderer.is_some() {
                 if let Some(json) = workspace::browser_json(&page.body) {
                     page.body = json;
                 }
