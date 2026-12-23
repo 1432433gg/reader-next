@@ -137,6 +137,9 @@ impl RemoteWebView {
         let client = Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
+            // Retire idle connections before the Node server's five-second
+            // keep-alive limit. Keep short-lived reuse during active polling.
+            .pool_idle_timeout(Duration::from_secs(2))
             .retry(reqwest::retry::never())
             .no_proxy()
             .build()?;
