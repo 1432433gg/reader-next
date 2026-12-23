@@ -34,7 +34,12 @@ impl HttpClient {
                 Policy::default().redirect(attempt)
             }
         });
-        let mut single = builder().retry(reqwest::retry::never()).redirect(policy);
+        // A single-use form cannot safely recover from a stale idle connection
+        // by resending the request. Share cookies, but start with a fresh socket.
+        let mut single = builder()
+            .pool_max_idle_per_host(0)
+            .retry(reqwest::retry::never())
+            .redirect(policy);
         if let Some(p) = proxy {
             let proxy = Proxy::all(p)?;
             normal = normal.proxy(proxy.clone());
