@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Pair with WebView Next 2.0.0 Lite or Full for dynamic Chinese pages and per-source rendering preferences.
+- Support interactive continuation on Full and GBK form search with single-submission protection.
+- Pin 1.3.0 explicitly. See [upgrade and rollback](releases/v1.3.0.md) for storage and compatibility details.
+
 ## 1.2.7
 
 - Match the mobile top edge to the shelf header and active reading background, including startup and offline colors.

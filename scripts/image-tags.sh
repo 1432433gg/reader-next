@@ -5,6 +5,13 @@ ref=$1
 event=$2
 extra=${3:-}
 
+# The paired release has exactly one immutable destination, including manual recovery.
+if [[ $ref == refs/tags/v1.3.0 ]]; then
+    [[ ($event == push || $event == workflow_dispatch) && -z $extra ]] || exit 2
+    printf '%s\n' '1.3.0'
+    exit 0
+fi
+
 if [[ $ref =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     version=${BASH_REMATCH[1]}
     printf '%s\n' "$version"

@@ -2,6 +2,22 @@
 
 自用的阅读 3.0 服务端：Rust 后端负责书源解析、账号、缓存和定时检查新章节，Vue 前端负责书架、阅读器和本地书籍。
 
+## Pinned pair
+
+Use Reader 1.3.0 with one fresh WebView 2.0.0 renderer after publication. Both platforms (`linux/amd64`, `linux/arm64`) use the same tags. Existing channels and GitHub Latest stay unchanged. Pin both images explicitly.
+
+```sh
+export READER_IMAGE=ghcr.io/1432433gg/reader-next:1.3.0
+export EDITION=lite  # use full for interactive prompts
+export WEBVIEW_IMAGE=ghcr.io/1432433gg/webview-next:2.0.0-$EDITION
+docker pull "$READER_IMAGE"
+docker pull "$WEBVIEW_IMAGE"
+```
+
+Back up Reader data and configuration first and keep its storage mounted. Use a private network and matching service keys. To revert, restore the previous configuration and pin Reader 1.2.7 and WebView 1.1.2. Restore a compatible backup separately if needed. Source compatibility was tested in simulation only.
+
+Follow the [paired deployment](docs/webview-next.md) and [release notes](releases/v1.3.0.md). The existing installer and latest channel below do not select the new pair.
+
 ## 使用
 
 ### VPS 一键安装
@@ -125,7 +141,7 @@ cd frontend && npm test         # 前端测试
 cd frontend && npm run build    # 前端构建
 ```
 
-发版：`./scripts/release.sh vx.y.z` 改版本号、打标签、推送，GitHub Actions 构建镜像并发布到 `ghcr.io`；更新内容写在 `CHANGELOG.md`。文档站在 `docs/`，发布到 GitHub Pages 要在 Actions 里手动运行「Deploy Docs to GitHub Pages」。
+Release maintainers should follow the [paired release procedure](docs/paired-release.md). The release helper only validates approved inputs. Pages deployment remains separate.
 
 ## 致谢
 

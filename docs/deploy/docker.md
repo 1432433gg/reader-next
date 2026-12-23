@@ -21,7 +21,7 @@ Default image repo: `ghcr.io/1432433gg/reader-next`.
 
 Tags:
 
-- `latest`: newest release.
+- `latest` stays on the existing channel. Select the 1.3.0 pin explicitly for WebView 2.0.0.
 - `x.y.z`: exact release (the git tag without the leading `v`).
 
 Architectures:
@@ -77,21 +77,7 @@ cp .env.dev.example .env.dev
 
 ## Release flow
 
-1. Verify changes locally.
-2. Bump versions and create a tag through the release helper:
-
-```bash
-./scripts/release.sh vx.y.z
-```
-
-3. Pushing the `vx.y.z` tag triggers `.github/workflows/docker-publish.yml`.
-4. The workflow builds `amd64` and `arm64` natively, then creates a multi-arch manifest.
-
-Verify a published image:
-
-```bash
-docker buildx imagetools inspect ghcr.io/1432433gg/reader-next:x.y.z
-```
+Use the [reviewed procedure](../paired-release.md). The release helper is read-only and requires the exact version, reviewed SHA and notes hash. For the new pair use the [pinned images](../../README.md#pinned-pair).
 
 ## Manual image test
 
