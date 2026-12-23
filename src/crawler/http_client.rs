@@ -19,7 +19,9 @@ impl HttpClient {
                 .cookie_provider(cookies.clone())
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         };
-        let mut normal = builder();
+        // Alternating with the separate form transport can leave an ordinary
+        // socket idle beyond a common five-second server keep-alive window.
+        let mut normal = builder().pool_idle_timeout(Duration::from_secs(4));
         let policy = Policy::custom(|attempt| {
             // Only the initial hop can still be a POST. Following 301/302/303
             // changes it to GET, which can then follow ordinary redirects.
