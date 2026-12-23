@@ -38,6 +38,6 @@ WebView accepts UTF-8 requests and a prepared GBK form POST. Other non-UTF-8 req
 
 Use the default form media type or set `Content-Type` to `application/x-www-form-urlencoded` with a compatible charset. Supply the raw keyword. Reader encodes names and values once before choosing direct HTTP, Lite, Full or the verification workspace. In the static template, `+` represents a space and `%2B` a literal plus. In the keyword, `+` and `%` are always data. Invalid static escapes, conflicting charsets and characters outside GBK stop the request before dispatch.
 
-Reader disables automatic retries for these forms. Direct HTTP decodes the response using a valid response charset, then HTML meta, then GBK. Browser-rendered pages already contain Unicode text.
+Reader disables automatic retries for these forms. A 307 or 308 that would repeat the submission stops the search. A 301, 302 or 303 can continue with a bodyless GET. For browser routes, update WebView alongside Reader. Reader requires the `single_submission` capability before sending a prepared form and reports an error if it is missing. Direct HTTP decodes the response using a valid response charset, then HTML meta, then GBK. Browser-rendered pages already contain Unicode text.
 
 To disable rendering, reset forced sources, start Reader without the overlay and unset REMOTE_WEBVIEW_URL. Keep all Reader data. See [interaction](webview-verification.md).

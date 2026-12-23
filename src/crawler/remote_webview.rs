@@ -1,5 +1,6 @@
 use crate::crawler::{
     fetcher::{FetchResponse, HttpMethod, RequestSpec},
+    http_client::FORM_RESUBMISSION_BLOCKED,
     url_analyzer::webview_link,
 };
 use crate::error::error::AppError;
@@ -104,6 +105,8 @@ struct RenderRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    single_submission: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     js_source: Option<&'a str>,
     wait_ms: u64,
     purpose: &'static str,
@@ -134,6 +137,7 @@ impl RemoteWebView {
         let client = Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .build()?;
         Ok(Self {
@@ -146,6 +150,10 @@ impl RemoteWebView {
     }
 
     pub async fn capabilities(&self) -> anyhow::Result<(&'static str, Duration)> {
+        self.render_capabilities(false).await
+    }
+
+    async fn render_capabilities(&self, single_submission: bool) -> anyhow::Result<(&'static str, Duration)> {
         let reply = self.private_request("/capabilities")?.timeout(Duration::from_secs(5))
             .send().await.map_err(|_| anyhow!("WebView 服务无法连接"))?;
         ensure!(reply.status() == StatusCode::OK, "WebView 服务密钥不一致或版本不兼容");
@@ -153,6 +161,10 @@ impl RemoteWebView {
         let timeout = data["timeout_ms"].as_u64().filter(|n| (1..=120_000).contains(n))
             .ok_or_else(|| anyhow!("WebView 超时配置无效"))?;
         ensure!(data["version"] == 2, "WebView 版本不兼容");
+        ensure!(
+            !single_submission || data["single_submission"] == true,
+            "WebView 暂不支持防止表单重复提交，请更新 WebView 后再搜索"
+        );
         let edition = match data["edition"].as_str() {
             Some("lite") => "lite",
             Some("full") => "full",
@@ -170,7 +182,7 @@ impl RemoteWebView {
             Some(scope) => scope.attach(self.private_request("/verification/render")?),
             None => self.private_request("/render.html")?,
         };
-        let (_, budget) = self.capabilities().await?;
+        let (_, budget) = self.render_capabilities(req.gbk_form).await?;
         let response = self.send_render(req, request.timeout(budget), purpose).await?;
         Self::read_document(response, Some(&req.url)).await
     }
@@ -214,6 +226,7 @@ impl RemoteWebView {
             http_method: &req.method,
             headers,
             body,
+            single_submission: req.gbk_form.then_some(true),
             js_source: req.web_js.as_deref(),
             wait_ms: req.web_view_delay_time,
             purpose,
@@ -224,7 +237,7 @@ impl RemoteWebView {
 
     pub(super) async fn begin_workspace(&self, req: &RequestSpec, scope: &SourceScope, purpose: &'static str) -> anyhow::Result<RenderOutcome> {
         let request = scope.attach(self.private_request("/verification/start")?);
-        let (edition, budget) = self.capabilities().await?;
+        let (edition, budget) = self.render_capabilities(req.gbk_form).await?;
         ensure!(edition == "full", "WebView Lite 不支持手动验证");
         let response = self.send_render(req, request.timeout(budget), purpose).await?;
         match response.status() {
@@ -260,6 +273,8 @@ impl RemoteWebView {
                 }
                 if let Ok(error) = serde_json::from_slice::<serde_json::Value>(&body) {
                     match (service_status, error["error"].as_str()) {
+                        (StatusCode::BAD_GATEWAY, Some("form_resubmission_blocked")) =>
+                            anyhow::bail!(FORM_RESUBMISSION_BLOCKED),
                         (StatusCode::BAD_GATEWAY, Some("empty_document")) =>
                             anyhow::bail!(WEBVIEW_EMPTY_DOCUMENT),
                         (StatusCode::BAD_GATEWAY, Some("document_failed")) =>
@@ -489,6 +504,7 @@ mod tests {
             "/:case",
             get(|Path(case): Path<String>| async move {
                 let (status, payload) = match case.as_str() {
+                    "replay" => (502, r#"{"error":"form_resubmission_blocked"}"#.to_string()),
                     "blank" => (502, r#"{"error":"empty_document"}"#.to_string()),
                     "document" => (502, r#"{"error":"document_failed"}"#.to_string()),
                     "timeout" => (504, r#"{"error":"render_timeout"}"#.to_string()),
@@ -503,6 +519,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::new();
         for (case, expected) in [
+            ("replay", FORM_RESUBMISSION_BLOCKED),
             ("blank", "收到空白页面"),
             ("document", "无法读取页面"),
             ("timeout", "等待页面加载超时"),

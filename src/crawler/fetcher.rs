@@ -1,4 +1,4 @@
-use crate::crawler::http_client::HttpClient;
+use crate::crawler::http_client::{HttpClient, FORM_RESUBMISSION_BLOCKED};
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -87,12 +87,13 @@ pub struct StrResponse {
 
 pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<FetchResponse> {
     let mut last_err: Option<anyhow::Error> = None;
-    let max_retries = req.retry;
+    let max_retries = if req.gbk_form { 0 } else { req.retry };
+    let transport = if req.gbk_form { client.single_submission() } else { client.client() };
     for attempt in 0..=max_retries {
         let req = req.clone();
         let mut builder = match req.method {
-            HttpMethod::GET => client.client().get(&req.url),
-            HttpMethod::POST => client.client().post(&req.url),
+            HttpMethod::GET => transport.get(&req.url),
+            HttpMethod::POST => transport.post(&req.url),
         };
 
         let mut has_content_type = false;
@@ -125,6 +126,9 @@ pub async fn fetch(client: &HttpClient, req: RequestSpec) -> anyhow::Result<Fetc
         match builder.send().await {
             Ok(res) => {
                 let status = res.status().as_u16();
+                if req.gbk_form && matches!(status, 307 | 308) {
+                    anyhow::bail!(FORM_RESUBMISSION_BLOCKED);
+                }
                 tracing::debug!("fetch response status: {}", status);
                 let is_successful = res.status().is_success();
                 let url = res.url().to_string();
@@ -299,6 +303,40 @@ fn is_xml_response(content_type: Option<&str>, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prepared_form_stops_before_replay_and_allows_redirects_after_get() {
+        use axum::{http::Method, response::Redirect, routing::any, Router};
+        use std::sync::{Arc, Mutex};
+
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let requests = hits.clone();
+        let app = Router::new()
+            .route("/submit", any(|| async { Redirect::temporary("/result") }))
+            .route("/other", any(|| async { Redirect::to("/submit") }))
+            .route("/result", any(move |method: Method, body: String| async move {
+                requests.lock().unwrap().push((method, body));
+                "ok"
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(5, None).unwrap();
+        let mut spec = RequestSpec {
+            url: format!("http://{address}/submit"),
+            method: HttpMethod::POST,
+            body: Some("q=%C8%FD".into()),
+            gbk_form: true,
+            ..Default::default()
+        };
+        let error = fetch(&client, spec.clone()).await.unwrap_err();
+        assert_eq!(error.to_string(), FORM_RESUBMISSION_BLOCKED);
+        assert!(hits.lock().unwrap().is_empty());
+        spec.url = format!("http://{address}/other");
+        assert_eq!(fetch(&client, spec).await.unwrap().body, "ok");
+        assert_eq!(*hits.lock().unwrap(), vec![(Method::GET, String::new())]);
+        server.abort();
+    }
 
     #[test]
     fn form_response_uses_valid_header_then_meta_then_gbk() {
