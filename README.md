@@ -2,22 +2,6 @@
 
 自用的阅读 3.0 服务端：Rust 后端负责书源解析、账号、缓存和定时检查新章节，Vue 前端负责书架、阅读器和本地书籍。
 
-## Pinned pair
-
-Use Reader 1.3.0 with one fresh WebView 2.0.0 renderer after publication. Both platforms (`linux/amd64`, `linux/arm64`) use the same tags. Reader latest tracks 1.3.0. Pin both images explicitly for reproducible upgrades.
-
-```sh
-export READER_IMAGE=ghcr.io/1432433gg/reader-next:1.3.0
-export EDITION=lite  # use full for interactive prompts
-export WEBVIEW_IMAGE=ghcr.io/1432433gg/webview-next:2.0.0-$EDITION
-docker pull "$READER_IMAGE"
-docker pull "$WEBVIEW_IMAGE"
-```
-
-Back up Reader data and configuration first and keep its storage mounted. Use a private network and matching service keys. To revert, restore the previous configuration and pin Reader 1.2.7 and WebView 1.1.2. Restore a compatible backup separately if needed. Source compatibility was tested in simulation only.
-
-Follow the [paired deployment](docs/webview-next.md) and [release notes](releases/v1.3.0.md). The Reader image alone does not configure a separate WebView service.
-
 ## 使用
 
 ### VPS 一键安装
@@ -37,10 +21,10 @@ docker run -d \
   ghcr.io/1432433gg/reader-next:latest
 ```
 
-或者在仓库目录里用 Compose：
+也可以在仓库根目录用 Docker Compose。登录、用户数和邀请码等写在 `docker/.env.docker` 里，注意不要把这个文件提交到仓库。
 
 ```bash
-cp docker/env.docker.example .env.docker   # 改端口、登录、用户数、邀请码等
+cp -n docker/env.docker.example docker/.env.docker   # 已有配置时保留原文件
 docker compose -f docker/compose.yml up -d
 ```
 
@@ -50,7 +34,40 @@ docker compose -f docker/compose.yml up -d
 
 数据库、上传的书和缓存都在容器的 `/app/storage`，一定要挂载 volume 或宿主机目录，不然删容器就丢数据。
 
-动态书源可按需启用独立 Chromium 服务，见[可选 WebView 渲染服务](docs/webview-next.md)。
+<a name="pinned-pair"></a>
+
+## 搭配 WebView 使用
+
+只看本地书或用普通书源，单独装 Reader 就行。有些书源要等网页脚本运行后才显示搜索结果、目录或正文，这时再加一个 [WebView](https://github.com/1432433gg/webview-next)。只更新 Reader 镜像不会自动安装 WebView。
+
+Reader 1.3.0 搭配 WebView 2.0.0 使用，按书源需要选 Lite 或 Full。
+
+- **Lite** 适合只需要加载动态网页的书源。
+- **Full** 适合还需要手动验证的书源。遇到支持的验证提示时，可以在 Reader 里打开验证窗口，完成后继续搜索或加载章节。
+
+Reader 的 `latest` 当前指向 `1.3.0`。用 Compose 同时部署两个服务时，可以固定镜像版本。`linux/amd64` 和 `linux/arm64` 用同一组标签。
+
+如果已经用 Compose 安装了 Reader，升级前先备份数据和配置。沿用原来的项目名和数据卷，为 WebView 新建容器。
+
+首次部署用 `openssl rand -hex 32` 生成一个密钥，妥善保存，在运行 Compose 的终端里把它设为环境变量 `WEBVIEW_INTERACTIVE_TOKEN`。Compose 会把同一个密钥传给两个服务。
+
+在 Reader 仓库根目录运行以下命令。
+
+```bash
+export READER_IMAGE=ghcr.io/1432433gg/reader-next:1.3.0
+export EDITION=lite  # 需要手动验证时改成 full
+export WEBVIEW_IMAGE=ghcr.io/1432433gg/webview-next:2.0.0-$EDITION
+docker pull "$READER_IMAGE"
+docker pull "$WEBVIEW_IMAGE"
+docker compose -f docker/compose.yml -f docker/compose.webview.yml config --quiet
+docker compose -f docker/compose.yml -f docker/compose.webview.yml up -d --wait
+```
+
+启动后，Reader 通过内网访问 WebView，不用开放 WebView 端口。在书源列表里可以选择「跟随书源规则」，也可以只对指定书源开启「强制 WebView」。
+
+需要回退时，恢复原配置，换回 Reader 1.2.7 和 WebView 1.1.2。如需恢复数据，先把兼容的备份恢复到独立的数据卷。起点和 69 书吧的书源只在模拟环境中测试过，尚未验证真实站点的可用性。
+
+分开部署、GBK 表单搜索和书源设置见 [WebView 配置说明](docs/webview-next.md)，本次改动见 [1.3.0 更新说明](releases/v1.3.0.md)。
 
 ## 要求
 
@@ -67,7 +84,7 @@ docker compose -f docker/compose.yml up -d
 
 ## 配置
 
-从 `.env` 或环境变量读取，完整示例见 `.env.example`；Docker 部署写在 `.env.docker` 里。
+从 `.env` 或环境变量读取，完整示例见 `.env.example`；Docker 部署写在 `docker/.env.docker` 里。
 
 | 配置 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -83,6 +100,7 @@ docker compose -f docker/compose.yml up -d
 | `LOG_LEVEL` | `info` | 日志级别，`off` 不输出 |
 | `REQUEST_TIMEOUT_SECS` | `15` | 请求书源的超时（秒） |
 | `REMOTE_WEBVIEW_URL` | 空 | 可选的独立 WebView 渲染服务地址 |
+| `WEBVIEW_INTERACTIVE_TOKEN` | 空 | 启用 WebView 时，两个服务要用同一个密钥（至少 32 字节） |
 | `CHAPTER_UPDATE_INTERVAL_HOURS` | `24` | 新章节自动检查间隔（小时），`0` 关闭 |
 | `CHAPTER_UPDATE_CONCURRENCY` | `3` | 新章节检查同时请求的书源数 |
 
@@ -141,7 +159,7 @@ cd frontend && npm test         # 前端测试
 cd frontend && npm run build    # 前端构建
 ```
 
-Release maintainers should follow the [paired release procedure](docs/paired-release.md). The release helper only validates approved inputs. Pages deployment remains separate.
+发布新版本时，按 [Reader 和 WebView 配套发布流程](docs/paired-release.md) 操作。发布脚本只校验已审核的版本和发布说明，文档站需要单独发布。
 
 ## 致谢
 
