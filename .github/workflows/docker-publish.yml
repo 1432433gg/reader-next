@@ -16,6 +16,7 @@ concurrency:
   group: reader-next-docker-publish
   cancel-in-progress: false
 env:
+  REPLACE_WITHDRAWN_SHA: ${{ vars.REPLACE_WITHDRAWN_SHA }}
   APPROVED: ${{ vars.APPROVED_RELEASE_SHA }}
   NOTES: ${{ vars.APPROVED_NOTES_SHA256 }}
   IMAGE: ghcr.io/1432433gg/reader-next

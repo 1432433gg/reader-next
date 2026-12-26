@@ -21,7 +21,7 @@ Default image repo: `ghcr.io/1432433gg/reader-next`.
 
 Tags:
 
-- `latest` stays on the existing channel. Select the 1.3.0 pin explicitly for WebView 2.0.0.
+- `latest` tracks Reader 1.3.0. Pin 1.3.0 explicitly for a reproducible deployment with WebView 2.0.0.
 - `x.y.z`: exact release (the git tag without the leading `v`).
 
 Architectures:

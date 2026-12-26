@@ -4,7 +4,7 @@
 
 ## Pinned pair
 
-Use Reader 1.3.0 with one fresh WebView 2.0.0 renderer after publication. Both platforms (`linux/amd64`, `linux/arm64`) use the same tags. Existing channels and GitHub Latest stay unchanged. Pin both images explicitly.
+Use Reader 1.3.0 with one fresh WebView 2.0.0 renderer after publication. Both platforms (`linux/amd64`, `linux/arm64`) use the same tags. Reader latest tracks 1.3.0. Pin both images explicitly for reproducible upgrades.
 
 ```sh
 export READER_IMAGE=ghcr.io/1432433gg/reader-next:1.3.0
@@ -16,7 +16,7 @@ docker pull "$WEBVIEW_IMAGE"
 
 Back up Reader data and configuration first and keep its storage mounted. Use a private network and matching service keys. To revert, restore the previous configuration and pin Reader 1.2.7 and WebView 1.1.2. Restore a compatible backup separately if needed. Source compatibility was tested in simulation only.
 
-Follow the [paired deployment](docs/webview-next.md) and [release notes](releases/v1.3.0.md). The existing installer and latest channel below do not select the new pair.
+Follow the [paired deployment](docs/webview-next.md) and [release notes](releases/v1.3.0.md). The Reader image alone does not configure a separate WebView service.
 
 ## 使用
 

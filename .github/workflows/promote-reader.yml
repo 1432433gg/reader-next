@@ -1,0 +1,49 @@
+name: Promote verified Reader 1.3.0 to latest
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: Verified Reader 1.3.0 index after native pulls
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: reader-next-docker-publish
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.actor == '1432433gg' && github.ref == 'refs/tags/v1.3.0' && github.sha == vars.APPROVED_RELEASE_SHA && inputs.digest == vars.APPROVED_READER_INDEX
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ghcr.io/1432433gg/reader-next
+      INDEX: ${{ inputs.digest }}
+      PREVIOUS: sha256:b05b81f5c8e8f13a8dcef00bcac7c03599f0c0c6f8ecd45cb7ba2b45b2b07ab2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oras-project/setup-oras@v1
+        with:
+          version: 1.3.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Advance latest only from the recorded 1.2.7 index
+        run: |
+          set -euo pipefail
+          [[ "$INDEX" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$GITHUB_REPOSITORY" = 1432433gg/reader-next
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/tags/v1.3.0 | cut -f1)" = "$GITHUB_SHA"
+          test "$(oras resolve "$IMAGE:1.2.7")" = "$PREVIOUS"
+          test "$(oras resolve "$IMAGE:1.3.0")" = "$INDEX"
+          test "$(oras resolve "$IMAGE:latest")" = "$PREVIOUS"
+          oras tag "$IMAGE@$INDEX" latest
+          test "$(oras resolve "$IMAGE:latest")" = "$INDEX"
+          echo "Verified latest $INDEX"
