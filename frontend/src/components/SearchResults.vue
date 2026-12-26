@@ -84,7 +84,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useBookshelfStore } from '../stores/bookshelf'
+import { searchQueryKey, useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import { useSourceStore } from '../stores/source'
@@ -111,7 +111,7 @@ const {
   searchSourceUrl: selectedSourceUrl,
 } = storeToRefs(shelfStore)
 
-let eventSource: EventSource | null = null
+let activeSearch: { query: string, stream: EventSource } | null = null
 const sourceFailures = ref<string[]>([])
 const showBookDetail = ref(false)
 const selectedBook = ref<Book | SearchBook | null>(null)
@@ -156,10 +156,9 @@ const displayResults = computed<SearchBook[]>(() => {
 })
 
 function closeEventSource() {
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
-  }
+  const previous = activeSearch
+  activeSearch = null
+  previous?.stream.close()
 }
 
 function ensureSearchSelection() {
@@ -178,23 +177,19 @@ function ensureSearchSelection() {
 }
 
 function doSearch(key: string) {
-  closeEventSource()
-  sourceFailures.value = []
-  const searchParams = {
-    key,
-    scope: searchScope.value,
-    group: searchScope.value === 'group' ? selectedGroup.value : '',
-    sourceUrl: searchScope.value === 'source' ? selectedSourceUrl.value : '',
-  }
+  const scope = searchScope.value
+  const group = scope === 'group' ? selectedGroup.value : ''
+  const sourceUrl = scope === 'source' ? selectedSourceUrl.value : ''
+  const searchParams = { key, scope, group, sourceUrl }
+  const query = searchQueryKey(searchParams)
   shelfStore.persistSearchPreferences()
 
-  if (searchScope.value === 'group' && !selectedGroup.value) {
-    shelfStore.searchResults = []
-    shelfStore.isSearching = false
-    return
-  }
+  // Clearing a hidden selection on Enter must not resubmit the active form.
+  if (activeSearch?.query === query) return
+  closeEventSource()
+  sourceFailures.value = []
 
-  if (searchScope.value === 'source' && !selectedSourceUrl.value) {
+  if ((scope === 'group' && !group) || (scope === 'source' && !sourceUrl)) {
     shelfStore.searchResults = []
     shelfStore.isSearching = false
     return
@@ -213,13 +208,13 @@ function doSearch(key: string) {
   const stream = searchBookMultiSSE({
     key,
     concurrentCount: 24,
-    bookSourceGroup: searchScope.value === 'group' ? selectedGroup.value : undefined,
-    bookSourceUrl: searchScope.value === 'source' ? selectedSourceUrl.value : undefined,
+    bookSourceGroup: group || undefined,
+    bookSourceUrl: sourceUrl || undefined,
   })
 
-  eventSource = stream
+  activeSearch = { query, stream }
   stream.onmessage = (event) => {
-    if (eventSource !== stream) return
+    if (activeSearch?.stream !== stream) return
     try {
       const data = JSON.parse(event.data)
       if (data.data && Array.isArray(data.data)) {
@@ -231,14 +226,14 @@ function doSearch(key: string) {
   }
 
   stream.addEventListener('source_failure', (event) => {
-    if (eventSource !== stream) return
+    if (activeSearch?.stream !== stream) return
     const { errorMsg } = JSON.parse(event.data)
     if (typeof errorMsg === 'string' && !sourceFailures.value.includes(errorMsg)) {
       sourceFailures.value = [...sourceFailures.value, errorMsg]
     }
   })
   stream.addEventListener('end', () => {
-    if (eventSource !== stream) return
+    if (activeSearch?.stream !== stream) return
     shelfStore.isSearching = false
     if (!sourceFailures.value.length) {
       shelfStore.cacheSearchResults({ ...searchParams, results: shelfStore.searchResults })
@@ -247,7 +242,7 @@ function doSearch(key: string) {
   })
 
   stream.onerror = () => {
-    if (eventSource !== stream) return
+    if (activeSearch?.stream !== stream) return
     sourceFailures.value.push('搜索未完成，请重试')
     shelfStore.isSearching = false
     closeEventSource()
@@ -255,7 +250,7 @@ function doSearch(key: string) {
 }
 
 watch(
-  [searchKey, searchScope, selectedGroup, selectedSourceUrl, () => shelfStore.searchRequestId],
+  [() => searchKey.value.trim(), searchScope, selectedGroup, selectedSourceUrl, () => shelfStore.searchRequestId],
   ([key, , group, sourceUrl]) => {
     ensureSearchSelection()
     // A newly selected default will trigger this watcher again.

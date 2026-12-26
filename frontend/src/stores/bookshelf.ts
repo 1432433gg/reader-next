@@ -55,12 +55,12 @@ function loadSearchPreferences(): SearchPreferences {
   }
 }
 
-function buildSearchCacheKey(params: SearchCacheParams) {
+export function searchQueryKey(params: SearchCacheParams) {
   return JSON.stringify({
     key: params.key.trim(),
     scope: params.scope,
-    group: params.group || '',
-    sourceUrl: params.sourceUrl || '',
+    group: params.scope === 'group' ? params.group : '',
+    sourceUrl: params.scope === 'source' ? params.sourceUrl : '',
   })
 }
 
@@ -250,9 +250,9 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   }
 
   function getCachedSearchResults(params: SearchCacheParams) {
-    const cacheKey = buildSearchCacheKey(params)
+    const cacheKey = searchQueryKey(params)
     const now = Date.now()
-    const entry = searchCache.value.find((item) => buildSearchCacheKey(item) === cacheKey)
+    const entry = searchCache.value.find((item) => searchQueryKey(item) === cacheKey)
     if (!entry) return null
     if (now - entry.updatedAt > SEARCH_CACHE_TTL) {
       searchCache.value = searchCache.value.filter((item) => item !== entry)
@@ -270,10 +270,10 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
       results: params.results.slice(),
       updatedAt: Date.now(),
     }
-    const cacheKey = buildSearchCacheKey(entry)
+    const cacheKey = searchQueryKey(entry)
     searchCache.value = [
       entry,
-      ...searchCache.value.filter((item) => buildSearchCacheKey(item) !== cacheKey),
+      ...searchCache.value.filter((item) => searchQueryKey(item) !== cacheKey),
     ].slice(0, SEARCH_CACHE_LIMIT)
   }
 
