@@ -44,6 +44,18 @@ describe('bookshelf search state', () => {
     vi.mocked(listBrowserCacheSummary).mockResolvedValue([])
   })
 
+  it('signals a same-key retry after completion without duplicating an active search', () => {
+    const store = useBookshelfStore()
+    store.startSearch('三国😀')
+    const first = store.searchRequestId
+    store.isSearching = true
+    store.startSearch('三国😀')
+    expect(store.searchRequestId).toBe(first)
+    store.isSearching = false
+    store.startSearch('三国😀')
+    expect(store.searchRequestId).toBe(first + 1)
+  })
+
   it('starts searches in single-source scope by default', () => {
     const store = useBookshelfStore()
 

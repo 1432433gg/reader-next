@@ -10,6 +10,17 @@ use std::sync::LazyLock;
 
 const FORM: &str = "application/x-www-form-urlencoded";
 
+const CHARSET_CONFLICT: &str = "GBK 表单编码冲突，请将 Content-Type 的 charset 设为 GBK";
+const INVALID_ESCAPE: &str = "GBK 表单中的百分号转义无效，请使用 %HH 或 %25 表示百分号";
+const UNREPRESENTABLE: &str = "GBK 表单含有无法表示的字符，请修改关键词或表单内容";
+
+// Only fixed, actionable messages may cross the multi-source stream boundary.
+pub(crate) fn gbk_validation_message(message: &str) -> Option<&'static str> {
+    [CHARSET_CONFLICT, INVALID_ESCAPE, UNREPRESENTABLE]
+        .into_iter()
+        .find(|&allowed| allowed == message)
+}
+
 pub(super) fn prepare(
     rule: &mut String,
     headers: &HeaderSpec,
@@ -50,7 +61,7 @@ pub(super) fn prepare(
                 if name.trim().eq_ignore_ascii_case("charset")
                     && !value.trim().trim_matches(['"', '\'']).trim().eq_ignore_ascii_case("gbk")
                 {
-                    return Err(AppError::BadRequest("GBK 表单编码冲突，请将 Content-Type 的 charset 设为 GBK".into()));
+                    return Err(AppError::BadRequest(CHARSET_CONFLICT.into()));
                 }
             }
         }
@@ -101,7 +112,7 @@ fn component(
         let token = caps.get(0).unwrap();
         encode(&template[offset..token.start()], out)?;
         match token.as_str() {
-            "%" => return Err(AppError::BadRequest("GBK 表单中的百分号转义无效，请使用 %HH 或 %25 表示百分号".into())),
+            "%" => return Err(AppError::BadRequest(INVALID_ESCAPE.into())),
             literal if literal == "+" || literal.starts_with('%') => out.push_str(literal),
             expression => {
                 let name = match expression {
@@ -120,7 +131,7 @@ fn component(
 fn encode(text: &str, out: &mut String) -> Result<(), AppError> {
     let (bytes, _, errors) = GBK.encode(text);
     if errors {
-        return Err(AppError::BadRequest("GBK 表单含有无法表示的字符，请修改关键词或表单内容".into()));
+        return Err(AppError::BadRequest(UNREPRESENTABLE.into()));
     }
     out.extend(url::form_urlencoded::byte_serialize(&bytes));
     Ok(())

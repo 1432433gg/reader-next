@@ -1,6 +1,6 @@
 # Optional WebView Next 2.0
 
-Use [Reader 1.3.0 with one edition of WebView 2.0.0](../releases/v1.3.0.md). For published images select the [explicit pins](../README.md#pinned-pair), omit both build commands below and preserve the existing Reader volume.
+Use [Reader 1.3.0 with one edition of WebView 2.0.0](../releases/v1.3.0.md). For published images select the [explicit pins](../README.md#pinned-pair), skip the three local exports and both build commands below, start at the first `docker compose` command and preserve the existing Reader volume.
 
 Build the paired Reader checkout and **one** fresh renderer. Lite includes Chromium Headless Shell. Full includes complete Chromium with a private interaction window. Both are headless, sandboxed, include CJK fonts and support linux/amd64 and linux/arm64. The examples use local images. They make no assumptions about registry availability.
 

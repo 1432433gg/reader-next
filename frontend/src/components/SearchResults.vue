@@ -62,8 +62,9 @@
       </div>
     </div>
 
-    <p v-for="problem in sourceFailures" :key="problem" role="status">{{ problem }}</p>
+    <p v-for="problem in sourceFailures" :key="problem" class="source-failure" role="status">{{ problem }}</p>
     <BookGrid
+      v-if="displayResults.length || !sourceFailures.length"
       :books="displayResults"
       :is-search="true"
       :loading="isSearching && displayResults.length === 0"
@@ -209,14 +210,16 @@ function doSearch(key: string) {
   shelfStore.searchResults = []
   shelfStore.isSearching = true
 
-  eventSource = searchBookMultiSSE({
+  const stream = searchBookMultiSSE({
     key,
     concurrentCount: 24,
     bookSourceGroup: searchScope.value === 'group' ? selectedGroup.value : undefined,
     bookSourceUrl: searchScope.value === 'source' ? selectedSourceUrl.value : undefined,
   })
 
-  eventSource.onmessage = (event) => {
+  eventSource = stream
+  stream.onmessage = (event) => {
+    if (eventSource !== stream) return
     try {
       const data = JSON.parse(event.data)
       if (data.data && Array.isArray(data.data)) {
@@ -227,13 +230,15 @@ function doSearch(key: string) {
     } catch { /* skip */ }
   }
 
-  eventSource.addEventListener('source_failure', (event) => {
+  stream.addEventListener('source_failure', (event) => {
+    if (eventSource !== stream) return
     const { errorMsg } = JSON.parse(event.data)
     if (typeof errorMsg === 'string' && !sourceFailures.value.includes(errorMsg)) {
       sourceFailures.value = [...sourceFailures.value, errorMsg]
     }
   })
-  eventSource.addEventListener('end', () => {
+  stream.addEventListener('end', () => {
+    if (eventSource !== stream) return
     shelfStore.isSearching = false
     if (!sourceFailures.value.length) {
       shelfStore.cacheSearchResults({ ...searchParams, results: shelfStore.searchResults })
@@ -241,50 +246,27 @@ function doSearch(key: string) {
     closeEventSource()
   })
 
-  eventSource.addEventListener('error', () => {
-    shelfStore.isSearching = false
-    closeEventSource()
-  })
-
-  eventSource.onerror = () => {
+  stream.onerror = () => {
+    if (eventSource !== stream) return
+    sourceFailures.value.push('搜索未完成，请重试')
     shelfStore.isSearching = false
     closeEventSource()
   }
 }
 
-let lastSearchKey = ''
-let lastSearchScope = ''
-let lastSearchGroup = ''
-let lastSearchSourceUrl = ''
-
 watch(
-  [() => shelfStore.searchKey, searchScope, selectedGroup, selectedSourceUrl],
-  ([key, scope, group, sourceUrl]) => {
+  [searchKey, searchScope, selectedGroup, selectedSourceUrl, () => shelfStore.searchRequestId],
+  ([key, , group, sourceUrl]) => {
     ensureSearchSelection()
-    shelfStore.persistSearchPreferences()
+    // A newly selected default will trigger this watcher again.
+    if (group !== selectedGroup.value || sourceUrl !== selectedSourceUrl.value) return
     if (key) {
-      // 如果搜索条件没变且已有结果，不重新搜索
-      const conditionsUnchanged =
-        key === lastSearchKey &&
-        scope === lastSearchScope &&
-        group === lastSearchGroup &&
-        sourceUrl === lastSearchSourceUrl
-      if (conditionsUnchanged && shelfStore.searchResults.length > 0) {
-        return
-      }
-      lastSearchKey = key
-      lastSearchScope = scope
-      lastSearchGroup = group
-      lastSearchSourceUrl = sourceUrl
       doSearch(key)
     } else {
       closeEventSource()
+      sourceFailures.value = []
       shelfStore.searchResults = []
       shelfStore.isSearching = false
-      lastSearchKey = ''
-      lastSearchScope = ''
-      lastSearchGroup = ''
-      lastSearchSourceUrl = ''
     }
   },
   { immediate: true }
@@ -344,6 +326,14 @@ defineEmits<{
 </script>
 
 <style scoped>
+.source-failure {
+  margin-bottom: var(--space-3);
+  padding: var(--space-3);
+  border-left: 3px solid var(--color-warning);
+  background: var(--color-bg-elevated);
+  overflow-wrap: anywhere;
+}
+
 .search-results {
   height: 100%;
   min-height: 0;

@@ -2519,25 +2519,12 @@ pub async fn search_book_multi_sse(
                             stop_adding = true;
                         }
                     }
-                    Ok((cur_idx, _source_name, Err(e))) => {
+                    Ok((cur_idx, source_name, Err(e))) => {
                         last_idx = cur_idx;
-                        if let AppError::Upstream(message) = &e {
-                            if message.starts_with("站点") || message.starts_with("WebView") || message.contains("书源验证") {
-                                let label = if matches!(
-                                    message.as_str(),
-                                    WEBVIEW_EMPTY_DOCUMENT | WEBVIEW_DOCUMENT_FAILED | WEBVIEW_RENDER_TIMEOUT
-                                ) {
-                                    message.as_str()
-                                } else if message.starts_with("WebView service") {
-                                    "WebView 渲染未完成"
-                                } else {
-                                    message.as_str()
-                                };
-                                let payload = json_err(&format!("{}：{label}", _source_name));
-                                let _ = tx.send(Event::default().event("source_failure").data(payload)).await;
-                            }
-                        }
-                        tracing::error!("search_book error from {}: {:?}", _source_name, e);
+                        let label = search_failure_label(&e);
+                        let payload = json_err(&format!("{source_name}：{label}"));
+                        let _ = tx.send(Event::default().event("source_failure").data(payload)).await;
+                        tracing::error!("search_book error from {}: {:?}", source_name, e);
                     }
                     Err(e) => {
                         tracing::error!("task join error: {:?}", e);
@@ -3178,6 +3165,41 @@ pub async fn book_source_debug_sse(
     Ok(Sse::new(ReceiverStream::new(rx).map(Ok)))
 }
 
+fn search_failure_label(error: &AppError) -> &str {
+    const FAILED: &str = "搜索失败，请稍后重试";
+    match error {
+        AppError::BadRequest(message) => {
+            crate::crawler::url_analyzer::gbk_validation_message(message).unwrap_or(FAILED)
+        }
+        AppError::Upstream(message) => match message.as_str() {
+            WEBVIEW_EMPTY_DOCUMENT | WEBVIEW_DOCUMENT_FAILED | WEBVIEW_RENDER_TIMEOUT => message,
+            text if text.starts_with("WebView service") || text.starts_with("WebView verification") => {
+                "WebView 渲染未完成"
+            }
+            crate::crawler::http_client::FORM_RESUBMISSION_BLOCKED
+            | crate::crawler::remote_webview::VERIFICATION_REQUIRED
+            | "站点登录检查规则执行失败" | "站点登录检查未通过"
+            | "站点验证后书源规则未匹配到可用内容"
+            | "书源验证暂时不可用" | "书源验证已过期" | "已有书源验证正在进行" | "已取消书源验证"
+            | "WebView 服务未配置，请切回跟随书源规则"
+            | "WebView 不支持该请求的代理、编码、响应类型或 GET 请求体"
+            | "WebView 暂不支持防止表单重复提交，请更新 WebView 后再搜索"
+            | "WebView 服务无法连接" | "WebView 服务密钥不一致或版本不兼容"
+            | "WebView 能力响应无效" | "WebView 超时配置无效" | "WebView 版本不兼容"
+            | "WebView 版本无法识别" | "WebView Lite 不支持手动验证"
+            | "WebView 服务暂时繁忙或不可用" | "WebView 服务密钥未配置"
+            | "WebView 服务未启用工作区验证" | "WebView 服务请求失败：等待超时"
+            | "WebView 服务请求失败：请检查服务连接" | "WebView 服务响应读取失败：等待超时"
+            | "WebView 服务响应读取失败：连接中断" => message,
+            text if text.strip_prefix("站点返回 HTTP ").is_some_and(|code| {
+                code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
+            }) => text,
+            _ => FAILED,
+        },
+        _ => FAILED,
+    }
+}
+
 fn json_err(msg: &str) -> String {
     serde_json::json!({"errorMsg": msg}).to_string()
 }
@@ -3579,6 +3601,26 @@ fn take_available_source_sse_matches(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_failures_do_not_echo_request_or_service_details() {
+        use super::{search_failure_label, AppError, WEBVIEW_EMPTY_DOCUMENT};
+        let message = "GBK 表单含有无法表示的字符，请修改关键词或表单内容";
+        assert_eq!(search_failure_label(&AppError::BadRequest(message.into())), message);
+        for error in [
+            AppError::BadRequest(format!("{message} private")),
+            AppError::BadRequest("missing search_url".into()),
+            AppError::Upstream("WebView service returned private diagnostics".into()),
+            AppError::Upstream("private".into()),
+            AppError::Upstream("WebView private".into()),
+            AppError::Upstream("站点返回 HTTP 401 private".into()),
+        ] {
+            assert!(!search_failure_label(&error).contains("private"));
+            assert!(!search_failure_label(&error).contains("search_url"));
+        }
+        let empty = AppError::Upstream(WEBVIEW_EMPTY_DOCUMENT.into());
+        assert_eq!(search_failure_label(&empty), WEBVIEW_EMPTY_DOCUMENT);
+    }
+
     #[test]
     fn content_request_accepts_explicit_book_identity_and_legacy_clients() {
         let request: super::BookContentRequest = serde_json::from_value(serde_json::json!({

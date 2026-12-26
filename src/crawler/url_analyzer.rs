@@ -1,4 +1,5 @@
 mod gbk_form;
+pub(crate) use gbk_form::gbk_validation_message;
 
 use crate::crawler::fetcher::{HttpMethod, RequestSpec};
 use crate::error::error::AppError;

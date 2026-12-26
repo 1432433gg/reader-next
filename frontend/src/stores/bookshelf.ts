@@ -205,6 +205,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   const searchResults = ref<SearchBook[]>([])
   const isSearching = ref(false)
   const searchKey = ref('')
+  const searchRequestId = ref(0)
   const searchPreferences = loadSearchPreferences()
   const searchScope = ref<SearchScope>(searchPreferences.scope)
   const searchGroup = ref('')
@@ -235,6 +236,9 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     searchScope.value = options.scope || saved.scope
     searchGroup.value = options.group ?? (searchScope.value === 'group' ? saved.group : '')
     searchSourceUrl.value = options.sourceUrl ?? (searchScope.value === 'source' ? saved.sourceUrl : '')
+    // Vue won't notify a key watcher when the user submits the same text again.
+    // Avoid restarting an in-flight search when Enter is pressed twice.
+    if (!isSearching.value) searchRequestId.value++
     searchKey.value = nextKey
     persistSearchPreferences()
   }
@@ -425,7 +429,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     refreshRecentBooks, removeRecentBook, clearAllRecentBooks,
     groups, activeGroupId, displayGroups, filteredBooks,
     fetchGroups, saveGroup, removeGroup,
-    searchResults, isSearching, searchKey,
+    searchResults, isSearching, searchKey, searchRequestId,
     searchScope, searchGroup, searchSourceUrl, startSearch, clearSearch, isSearchMode,
     invalidateSearch() { searchCache.value = [] },
     persistSearchPreferences, getCachedSearchResults, cacheSearchResults,
